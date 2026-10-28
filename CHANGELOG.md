@@ -5,9 +5,10 @@
 ## Current develop
 
 ### Added (new features/APIs/variables/...)
-
+- [[PR XXXX]](https://github.com/parthenon-hpc-lab/parthenon/pull/XXXX) Add optional nanobind Python bindings (`PARTHENON_ENABLE_PYTHON`) built into application Python packages with `parthenon_add_python_module` (with a `parthenon` Python package including an argparse command line, and optional type stubs), a Python version of the advection example, and `ParthenonInitEnv(pin, RuntimeOptions)` to initialize from a populated `ParameterInput`
 
 ### Changed (changing behavior/API/variables/...)
+- [[PR XXXX]](https://github.com/parthenon-hpc-lab/parthenon/pull/XXXX) `ParthenonInitEnv` does not initialize Kokkos if it is already initialized, and `ParthenonFinalize` only finalizes Kokkos if Parthenon initialized it
 - [[PR 1480]](https://github.com/parthenon-hpc-lab/parthenon/pull/1480) Order package callbacks by dependencies declared with `CallbackRegistration`
 - [[PR 1481]](https://github.com/parthenon-hpc-lab/parthenon/pull/1481) Show warning for non standard compliant characters field labels and support internal replacement on output
 - [[PR 1473]](https://github.com/parthenon-hpc-lab/parthenon/pull/1473) Rename boundary buffer ids/comm channels to comm lanes (`MeshData::SetBoundBufferId` -> `MeshData::SetCommLane`, `Mesh::SetNumberOfCommChannels` -> `Mesh::SetNumberOfCommLanes`, old names are removed) and make `MeshData::partition` a pointer to the `BlockListPartition` the `MeshData` was built from
