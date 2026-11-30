@@ -175,6 +175,7 @@ void InitializeBufferCache(std::shared_ptr<MeshData<Real>> &md, COMM_MAP *comm_m
   pcache->epoch = comm_map->GetCurrentEpoch();
   if (pcache->lane >= 0) pcache->lane_epoch = comm_map->GetLaneEpoch(pcache->lane);
   ++pcache->initializations;
+  pcache->initialized = true;
 }
 
 // The sub-cache of md for a boundary type; on provider lanes, of one lane

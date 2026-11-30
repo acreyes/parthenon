@@ -251,6 +251,7 @@ struct BvarsSubCache_t {
     bnd_ops.clear();
     lane_current = false;
     lane_write_check.clear();
+    initialized = false;
   }
 
   bool RequiresReinitialize(Mesh *pmesh) const;
@@ -278,6 +279,9 @@ struct BvarsSubCache_t {
   std::size_t lane_epoch{0};
   // Number of times InitializeBufferCache ran on this sub-cache
   std::size_t initializations{0};
+  // InitializeBufferCache ran since the last clear(); a lane cache with no boundaries on
+  // this rank stays initialized until an epoch changes
+  bool initialized{false};
   // Provider lanes: a full check found the cache current with dense variables and active
   // buffers, so it stays current until the cache re-initializes (epoch change)
   bool lane_current{false};

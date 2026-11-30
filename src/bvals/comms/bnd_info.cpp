@@ -45,7 +45,8 @@ namespace parthenon {
 
 bool BvarsSubCache_t::RequiresReinitialize(Mesh *pmesh) const {
   const auto &comm_map = pmesh->boundary_comm_map;
-  return buf_vec.size() == 0 || epoch != comm_map.GetCurrentEpoch() ||
+  const bool uninitialized = lane >= 0 ? !initialized : buf_vec.size() == 0;
+  return uninitialized || epoch != comm_map.GetCurrentEpoch() ||
          (lane >= 0 && lane_epoch != comm_map.GetLaneEpoch(lane));
 }
 
