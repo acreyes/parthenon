@@ -85,7 +85,7 @@ input format or from Python) and pass it to
    ParthenonStatus ParthenonManager::ParthenonInitEnv(std::unique_ptr<ParameterInput> pin,
                                                       RuntimeOptions opts);
 
-``RuntimeOptions`` (``runtime_options.hpp``) holds the settings that otherwise come
+``RuntimeOptions`` (``argument_parser.hpp``) holds the settings that otherwise come
 from the command line flags, other than the input file:
 
 =====================  ===========  ==========================================
@@ -102,7 +102,10 @@ Member                 Flag         Meaning
 =====================  ===========  ==========================================
 
 MPI and Kokkos are only initialized if they are not already initialized (and
-``ParthenonFinalize`` only finalizes Kokkos if Parthenon initialized it). On a restart,
+``ParthenonFinalize`` only finalizes Kokkos if Parthenon initialized it).
+``ParthenonFinalize`` also clears the params of the mesh's packages, which can hold
+Kokkos views, since a package can be shared outside the mesh and outlive it, and resets
+``app_input`` and ``ProcessPackages``. On a restart,
 the parameters stored in the restart file are loaded first and ``pin`` is overlaid on
 top of them (``ParameterInput::Overlay``), just like an input file passed together with
 ``-r``. ``ParthenonInitEnv(argc, argv)`` is implemented on top of this overload: it

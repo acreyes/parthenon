@@ -169,13 +169,13 @@ jobs:
       # Python version of the advection example
       - name: advection-python
         run: |
-          cmake --build build -t advection-example-py
+          cmake --build build -t _advection
           cd build
           # Pick GPU with most available memory
           export CUDA_VISIBLE_DEVICES=$(nvidia-smi --query-gpu=memory.free,index --format=csv,nounits,noheader | sort -nr | head -1 | awk '{ print $NF }')
           # make sure parthenon tools is in our python path
           export PYTHONPATH="$PYTHONPATH:$(python -m site --user-site)"
-          ctest -R 'regression_(mpi_)?test:advection_python|python:cli'
+          ctest -R 'regression_(mpi_)?test:advection_python|python:'
       - uses: actions/upload-artifact@v4
         with:
           name: configure-log-python-${{ matrix.device }}

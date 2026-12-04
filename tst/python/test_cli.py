@@ -151,6 +151,7 @@ class TestParseArgs(unittest.TestCase):
         self.assertEqual(pin.GetReal("a", "str"), 2.0)
         self.assertIs(pin.GetBoolean("a", "bool"), True)
 
+
 class TestPackage(unittest.TestCase):
     def test_reexports_bindings(self):
         self.assertIs(parthenon.ParameterInput, parthenon._core.ParameterInput)

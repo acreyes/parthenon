@@ -326,7 +326,19 @@ void ParthenonManager::ParthenonInitPackagesAndMesh(
 }
 
 ParthenonStatus ParthenonManager::ParthenonFinalize() {
+  // Packages can be shared with code outside the mesh (e.g., Python), so they may
+  // outlive it. Their params can hold Kokkos views, so they are released here, before
+  // Kokkos is finalized.
+  if (pmesh) {
+    for (auto &[name, pkg] : pmesh->packages.AllPackages()) {
+      pkg->AllParams().reset();
+    }
+  }
   pmesh.reset();
+  // Drop the application callbacks, which can hold references to objects owned
+  // elsewhere (e.g., Python callables)
+  *app_input = ApplicationInput();
+  ProcessPackages = ProcessPackagesDefault;
   if (initialized_kokkos_ && Kokkos::is_initialized()) {
     Kokkos::finalize();
     initialized_kokkos_ = false;

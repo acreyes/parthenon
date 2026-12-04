@@ -19,27 +19,25 @@
 
 The advection package and driver are the C++ ones of the advection-example executable,
 which the advection package (built by parthenon_add_python_module) provides. This script
-is the application: it sets up the problem and the main program, and accepts the same
-command line as the C++ executable, e.g.,
-
-    python run_advection.py -i parthinput.advection parthenon/time/tlim=0.5
-
-and --pgen, which chooses between a problem generator that works on one block at a time
-and one that works on all blocks of a MeshData at once. Without an input file (or restart
-file), the parameters are set by advection_input(), which is the Python version of
-parthinput.advection:
+is the application: it sets up the problem and the main program. The parameters are set
+in Python by advection_input(), the Python version of parthinput.advection, and can be
+overridden on the command line:
 
     python run_advection.py parthenon/time/tlim=0.5
+
+The script accepts the same command line as the C++ executable, and --pgen, which
+chooses between a problem generator that works on one block at a time and one that works
+on all blocks of a MeshData at once.
 
 To run in parallel, launch the script on every rank with MPI, as for the C++ executable.
 MPI is initialized by ParthenonInitEnv, and each rank only works on its own blocks:
 
-    mpirun -np 4 python run_advection.py -i parthinput.advection --pgen mesh
+    mpirun -np 4 python run_advection.py --pgen mesh
 
-The build puts this script next to the advection package and creates a launcher,
-<build>/example/advection/advection-example-py, that runs it with the build's Python:
+The build puts this script next to the advection package, with the build's Python in
+its #! line, so the build's copy can be run directly:
 
-    mpirun -np 4 <build>/example/advection/advection-example-py -i parthinput.advection
+    mpirun -np 4 <build>/example/advection/python/run_advection.py
 """
 
 from __future__ import annotations
@@ -134,7 +132,9 @@ def process_packages(pin: parthenon.ParameterInput) -> parthenon.Packages:
     packages.Add(pkg)
 
     app = parthenon.StateDescriptor("advection_app")
-    app.PreFillDerivedBlock = advection.PreFill
+    # PreFill computes one_minus_advected, which the advection package's FillDerived
+    # uses, so it must run before it
+    app.FillDerivedBlock.Register(advection.PreFill, before=["advection_package"])
     app.PostFillDerivedBlock = advection.PostFill
     packages.Add(app)
     return packages
@@ -225,8 +225,9 @@ def block_problem_generator(
         mb.coords.Xc(3)[:, None, None],
     )
 
-    # Like the C++ problem generator, initialize all independent variables
-    with mb.pack(flags=[parthenon.Metadata.Independent]) as pack:
+    # Like the C++ problem generator, initialize all independent variables. They are
+    # only written, so they are not copied to the host (copy_in=[]).
+    with mb.pack(flags=[parthenon.Metadata.Independent], copy_in=[]) as pack:
         for name in pack.names:
             pack[name][:] = value
 
@@ -254,7 +255,8 @@ def mesh_problem_generator(
     # the with block copies each variable from all blocks, whose data is only contiguous
     # within each block, into one array that is contiguous over all blocks, which is
     # indexed [block, component, k, j, i]. Exiting copies the arrays back to the blocks.
-    with md.pack(flags=[parthenon.Metadata.Independent]) as pack:
+    # As the variables are only written, they are not copied in (copy_in=[]).
+    with md.pack(flags=[parthenon.Metadata.Independent], copy_in=[]) as pack:
         for name in pack.names:
             pack[name][:] = value[:, None]
 

@@ -30,7 +30,6 @@
 #include "mesh/mesh.hpp"
 #include "outputs/restart.hpp"
 #include "parameter_input.hpp"
-#include "runtime_options.hpp"
 #include "utils/error_checking.hpp"
 #include "utils/utils.hpp"
 

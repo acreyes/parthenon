@@ -22,29 +22,28 @@ parthenon_add_python_module(_advection
   PYTHON_SOURCES advection/__init__.py
   LINK_LIBRARIES advection-lib
   OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-  STUBS
 )
 lint_target(_advection)
 
-# The application, next to the package so that it can import it
-configure_file(run_advection.py ${CMAKE_CURRENT_BINARY_DIR}/run_advection.py COPYONLY)
-
-# Launcher that can be used like the advection-example executable
-set(ADVECTION_PY_PYTHON ${Python_EXECUTABLE})
-set(ADVECTION_PY_SCRIPT ${CMAKE_CURRENT_BINARY_DIR}/run_advection.py)
-configure_file(advection-example-py.in
-  ${PROJECT_BINARY_DIR}/example/advection/advection-example-py
-  @ONLY
-  FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
-                   WORLD_READ WORLD_EXECUTE)
-add_custom_target(advection-example-py ALL DEPENDS _advection)
+# The application, next to the package so that it can import it. Its #! line names the
+# build's Python, so that the build's copy can be run like the advection-example
+# executable, e.g., as the driver of the regression tests.
+file(READ run_advection.py _script)
+string(REGEX REPLACE "^#![^\n]*" "#!${Python_EXECUTABLE}" _script "${_script}")
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/run_advection.py "${_script}")
+file(CHMOD ${CMAKE_CURRENT_BINARY_DIR}/run_advection.py
+  PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
+              WORLD_READ WORLD_EXECUTE)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS run_advection.py)
 
 # Tests of the parthenon Python package (tst/python), which use this package
 if (PARTHENON_ENABLE_UNIT_TESTS)
-  add_test(NAME python:cli
-    COMMAND ${Python_EXECUTABLE} -m unittest -v test_cli
-    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/tst/python)
-  set_tests_properties(python:cli PROPERTIES
-    LABELS "python"
-    ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}")
+  foreach (_test IN ITEMS cli state)
+    add_test(NAME python:${_test}
+      COMMAND ${Python_EXECUTABLE} -m unittest -v test_${_test}
+      WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}/tst/python)
+    set_tests_properties(python:${_test} PROPERTIES
+      LABELS "python"
+      ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}")
+  endforeach()
 endif()

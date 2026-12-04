@@ -26,7 +26,6 @@
 #include "application_input.hpp"
 #include "parthenon_manager.hpp"
 #include "parthenon_nanobind.hpp"
-#include "runtime_options.hpp"
 #include "utils/utils.hpp"
 
 namespace parthenon {
@@ -42,19 +41,6 @@ struct ProcessPackagesAdapter {
     return func(pin.get());
   }
 };
-
-// Drop every callback (and therefore every Python callable) held by the manager and
-// every Python object held in package params, so that nothing that references Python
-// or Kokkos outlives finalization.
-void ReleaseCallbacks(ParthenonManager &pman) {
-  if (pman.pmesh) {
-    for (auto &[name, pkg] : pman.pmesh->packages.AllPackages()) {
-      pkg->AllParams().reset();
-    }
-  }
-  pman.ProcessPackages = ParthenonManager::ProcessPackagesDefault;
-  *pman.app_input = ApplicationInput();
-}
 } // namespace
 
 void BindManager(nb::module_ &m) {
@@ -160,14 +146,9 @@ void BindManager(nb::module_ &m) {
           "parameters (use ParthenonManager.pinput to access it afterwards).")
       .def("ParthenonInitPackagesAndMesh",
            [](PM &self) { self.ParthenonInitPackagesAndMesh(); })
-      .def(
-          "ParthenonFinalize",
-          [](PM &self) {
-            ReleaseCallbacks(self);
-            return self.ParthenonFinalize();
-          },
-          "Finalize Parthenon. Drivers and other objects holding simulation data must "
-          "be deleted before calling this.")
+      .def("ParthenonFinalize", &PM::ParthenonFinalize,
+           "Finalize Parthenon. Drivers and other objects holding simulation data must "
+           "be deleted before calling this.")
       .def_prop_ro(
           "pinput", [](PM &self) { return self.pinput.get(); },
           nb::rv_policy::reference_internal)

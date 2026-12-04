@@ -16,14 +16,34 @@
 # ========================================================================================
 """C++ components of the Parthenon advection example, as a Python library.
 
-The advection package and the driver that evolves it are compiled into the _advection
-module and re-exported here. The package also contains the parthenon subpackage, with
-the Parthenon bindings and Python helpers. Both are put in this package by
-parthenon_add_python_module. An application (e.g., run_advection.py) imports this
-package to set up and run a problem, and is run in parallel by launching it on every rank
-with MPI, e.g.,
+parthenon_add_python_module builds this package (see example/advection/python/
+CMakeLists.txt) from three parts:
 
-    mpirun -np 4 python run_advection.py -i parthinput.advection
+    advection/
+      __init__.py       this file, the package's public interface
+      _advection.<ext>  the extension module compiled from advection_bindings.cpp: the
+                        C++ advection package and driver, and the Parthenon bindings
+      parthenon/        Parthenon's Python package, which re-exports the Parthenon
+                        bindings compiled into _advection and adds Python helpers
+                        (e.g., parthenon.cli)
+
+The extension module is private to the package (hence the leading underscore). This
+file re-exports what applications use from it, so that applications only import the
+package:
+
+    import advection                  # the C++ components, e.g., advection.Initialize
+    from advection import parthenon   # Parthenon, e.g., parthenon.ParameterInput
+
+A downstream code follows the same pattern: its package's __init__.py imports the names
+it wants public from its extension module, and lists them, with parthenon, in __all__.
+The package can also define Python code of its own next to them. The Parthenon types
+returned by the extension module are the types in parthenon, so they can be passed
+between the two.
+
+An application (e.g., run_advection.py) imports this package to set up and run a
+problem, and is run in parallel by launching it on every rank with MPI, e.g.,
+
+    mpirun -np 4 python run_advection.py
 """
 
 from . import parthenon

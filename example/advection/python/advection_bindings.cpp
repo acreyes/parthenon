@@ -29,7 +29,11 @@ namespace nb = nanobind;
 
 NB_MODULE(_advection, m) {
   m.doc() = "C++ components of the Parthenon advection example";
-  // Registers the Parthenon types used below
+  // The Parthenon bindings are compiled into this module, rather than imported from a
+  // separate one. This binds them as the submodule _advection.parthenon, which the
+  // package's parthenon subpackage re-exports. It must come first: the functions below
+  // take and return Parthenon types (e.g., ParameterInput, StateDescriptor), which
+  // nanobind can only convert once they are bound.
   parthenon::python::ImportParthenon(m);
 
   m.def("Initialize", &advection_package::Initialize, nb::arg("pin"),
@@ -46,6 +50,11 @@ NB_MODULE(_advection, m) {
       .def(nb::init<parthenon::ParameterInput *, parthenon::ApplicationInput *,
                     parthenon::Mesh *>(),
            nb::arg("pin"), nb::arg("app_input"), nb::arg("mesh"),
-           // The driver refers to these, so they must outlive it
+           // The driver stores these pointers without owning the objects. keep_alive<1,
+           // n> makes the driver (argument 1, self) hold a reference to the Python
+           // object of argument n, so that Python cannot destroy pin, app_input or mesh
+           // while the driver exists, e.g., if the script drops its last reference to
+           // them. Here they are owned by the ParthenonManager, whose properties
+           // (pman.pinput, ...) return references that keep the manager alive.
            nb::keep_alive<1, 2>(), nb::keep_alive<1, 3>(), nb::keep_alive<1, 4>());
 }

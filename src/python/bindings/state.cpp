@@ -17,9 +17,13 @@
 // This file was made in part with generative AI.
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <typeindex>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "basic_types.hpp"
@@ -36,29 +40,30 @@
 namespace parthenon {
 namespace python {
 
+std::unordered_map<std::type_index, ParamReader> &ParamReaders() {
+  static std::unordered_map<std::type_index, ParamReader> readers;
+  return readers;
+}
+
 namespace {
-// Param types that can be read back into Python. Parameters of any other type can
-// only be used from C++.
-template <typename... Ts>
-struct ParamReader {
-  static nb::object Read(const StateDescriptor &pkg, const std::string &key) {
-    const std::type_index type = pkg.ParamType(key);
-    nb::object result;
-    const bool found = ((type == std::type_index(typeid(Ts)) &&
-                         (result = nb::cast(pkg.Param<Ts>(key)), true)) ||
-                        ...);
-    if (!found) {
-      throw nb::type_error(("Param '" + key + "' of package '" + pkg.label() +
-                            "' has type " + type.name() +
-                            " which is not readable from Python")
-                               .c_str());
-    }
-    return result;
+nb::object ReadParam(const StateDescriptor &pkg, const std::string &key) {
+  const std::type_index type = pkg.ParamType(key);
+  const auto &readers = ParamReaders();
+  const auto it = readers.find(type);
+  if (it == readers.end()) {
+    throw nb::type_error(("Param '" + key + "' of package '" + pkg.label() +
+                          "' has type " + type.name() +
+                          " which is not readable from Python (see "
+                          "parthenon::python::RegisterParamType)")
+                             .c_str());
   }
-};
-using PyParamReader = ParamReader<bool, int, Real, std::string, std::size_t,
-                                  std::vector<bool>, std::vector<int>, std::vector<Real>,
-                                  std::vector<std::string>, nb::object>;
+  return it->second(pkg, key);
+}
+
+template <typename... Ts>
+void RegisterParamTypes() {
+  (RegisterParamType<Ts>(), ...);
+}
 
 // Store Python scalars with the matching C++ type so that C++ code can read them with
 // Param<T>; any other Python object is stored as an nb::object.
@@ -75,6 +80,55 @@ void AddPyParam(StateDescriptor &pkg, const std::string &key, nb::handle value,
   } else {
     pkg.AddParam(key, nb::borrow<nb::object>(value), mutability);
   }
+}
+
+// Binds CallbackRegistration<Func>, the type of StateDescriptor callbacks with the
+// signature Func, as the Python class name. Each signature is bound once, and the
+// StateDescriptor callback properties (DefCallback) return these objects.
+template <typename Func>
+void BindCallbackRegistration(nb::module_ &m, const char *name) {
+  using CR = CallbackRegistration<Func>;
+  nb::class_<CR>(m, name,
+                 "A StateDescriptor callback and the packages whose callbacks it must "
+                 "run after or before. Assigning a callable to the StateDescriptor "
+                 "attribute registers it without dependencies.")
+      .def(
+          "Register",
+          [](CR &self, Func fn, const std::vector<std::string> &after,
+             const std::vector<std::string> &before) {
+            self.Register(std::move(fn), after, before);
+          },
+          nb::arg("fn"), nb::kw_only(), nb::arg("after") = std::vector<std::string>{},
+          nb::arg("before") = std::vector<std::string>{},
+          "Register fn to run after the same callback of the packages in after and "
+          "before that of the packages in before. Packages that do not register this "
+          "callback are ignored.")
+      .def_prop_ro("callback",
+                   [](const CR &self) -> std::optional<Func> {
+                     if (!self.IsRegistered()) return std::nullopt;
+                     return self.callback;
+                   })
+      .def_ro("depends_on", &CR::depends_on,
+              "Packages whose callbacks run before this one.")
+      .def_ro("required_by", &CR::required_by,
+              "Packages whose callbacks run after this one.")
+      .def("__bool__", &CR::IsRegistered);
+}
+
+// Binds the StateDescriptor callback Member as the property name. Reading it gives the
+// CallbackRegistration, whose Register method sets the callback with dependencies.
+// Assigning a callable sets the callback without dependencies, and assigning None
+// clears it.
+template <auto Member>
+void DefCallback(nb::class_<StateDescriptor> &cls, const char *name) {
+  using CR = std::remove_cvref_t<decltype(std::declval<StateDescriptor &>().*Member)>;
+  using Func = typename CR::FunctionType;
+  cls.def_prop_rw(
+      name, [](StateDescriptor &self) -> CR & { return self.*Member; },
+      [](StateDescriptor &self, std::optional<Func> fn) {
+        self.*Member = fn ? std::move(*fn) : Func(nullptr);
+      },
+      nb::arg("fn").none(), nb::rv_policy::reference_internal);
 }
 } // namespace
 
@@ -125,8 +179,26 @@ void BindState(nb::module_ &m) {
       .def_prop_ro("block", &MeshBlockData<Real>::GetBlockPointer,
                    nb::rv_policy::reference);
 
-  nb::class_<StateDescriptor>(m, "StateDescriptor")
-      .def(nb::init<const std::string &>(), nb::arg("label"))
+  using SD = StateDescriptor;
+  BindCallbackRegistration<decltype(SD::FillDerivedBlock)::FunctionType>(m,
+                                                                         "BlockCallback");
+  BindCallbackRegistration<decltype(SD::FillDerivedMesh)::FunctionType>(m,
+                                                                        "MeshCallback");
+  BindCallbackRegistration<decltype(SD::EstimateTimestepBlock)::FunctionType>(
+      m, "BlockTimestepCallback");
+  BindCallbackRegistration<decltype(SD::EstimateTimestepMesh)::FunctionType>(
+      m, "MeshTimestepCallback");
+  BindCallbackRegistration<decltype(SD::CheckRefinementBlock)::FunctionType>(
+      m, "BlockRefinementCallback");
+  BindCallbackRegistration<decltype(SD::UserWorkBeforeLoopMesh)::FunctionType>(
+      m, "MeshUserWorkCallback");
+
+  RegisterParamTypes<bool, int, Real, std::string, std::size_t, std::vector<bool>,
+                     std::vector<int>, std::vector<Real>, std::vector<std::string>,
+                     nb::object>();
+
+  nb::class_<SD> state_descriptor(m, "StateDescriptor");
+  state_descriptor.def(nb::init<const std::string &>(), nb::arg("label"))
       .def_prop_ro("label", &StateDescriptor::label)
       .def(
           "AddField",
@@ -142,24 +214,24 @@ void BindState(nb::module_ &m) {
           nb::arg("mutability") = Params::Mutability::Immutable,
           "Add a parameter. bool, int, float and str values are stored as the "
           "corresponding C++ type; any other object is stored as a Python object.")
-      .def("Param", &PyParamReader::Read, nb::arg("key"),
+      .def("Param", &ReadParam, nb::arg("key"),
            nb::sig("def Param(self, key: str) -> typing.Any"))
       .def(
           "HasParam",
           [](StateDescriptor &self, const std::string &key) {
             return self.AllParams().hasKey(key);
           },
-          nb::arg("key"))
-      .def_rw("PreFillDerivedBlock", &StateDescriptor::PreFillDerivedBlock)
-      .def_rw("FillDerivedBlock", &StateDescriptor::FillDerivedBlock)
-      .def_rw("PostFillDerivedBlock", &StateDescriptor::PostFillDerivedBlock)
-      .def_rw("PreFillDerivedMesh", &StateDescriptor::PreFillDerivedMesh)
-      .def_rw("FillDerivedMesh", &StateDescriptor::FillDerivedMesh)
-      .def_rw("PostFillDerivedMesh", &StateDescriptor::PostFillDerivedMesh)
-      .def_rw("EstimateTimestepBlock", &StateDescriptor::EstimateTimestepBlock)
-      .def_rw("EstimateTimestepMesh", &StateDescriptor::EstimateTimestepMesh)
-      .def_rw("CheckRefinementBlock", &StateDescriptor::CheckRefinementBlock)
-      .def_rw("UserWorkBeforeLoopMesh", &StateDescriptor::UserWorkBeforeLoopMesh);
+          nb::arg("key"));
+  DefCallback<&SD::PreFillDerivedBlock>(state_descriptor, "PreFillDerivedBlock");
+  DefCallback<&SD::FillDerivedBlock>(state_descriptor, "FillDerivedBlock");
+  DefCallback<&SD::PostFillDerivedBlock>(state_descriptor, "PostFillDerivedBlock");
+  DefCallback<&SD::PreFillDerivedMesh>(state_descriptor, "PreFillDerivedMesh");
+  DefCallback<&SD::FillDerivedMesh>(state_descriptor, "FillDerivedMesh");
+  DefCallback<&SD::PostFillDerivedMesh>(state_descriptor, "PostFillDerivedMesh");
+  DefCallback<&SD::EstimateTimestepBlock>(state_descriptor, "EstimateTimestepBlock");
+  DefCallback<&SD::EstimateTimestepMesh>(state_descriptor, "EstimateTimestepMesh");
+  DefCallback<&SD::CheckRefinementBlock>(state_descriptor, "CheckRefinementBlock");
+  DefCallback<&SD::UserWorkBeforeLoopMesh>(state_descriptor, "UserWorkBeforeLoopMesh");
 
   nb::class_<Packages_t>(m, "Packages")
       .def(nb::init<>())

@@ -36,6 +36,13 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <string>
+#include <typeindex>
+#include <typeinfo>
+#include <unordered_map>
+
+#include "interface/state_descriptor.hpp"
+
 namespace parthenon {
 namespace python {
 
@@ -56,6 +63,25 @@ inline nb::module_ ImportParthenon(nb::module_ &m) {
   BindAll(parthenon);
   nb::module_::import_("sys").attr("modules")[parthenon.attr("__name__")] = parthenon;
   return parthenon;
+}
+
+// Reads a param of a StateDescriptor into Python, for StateDescriptor.Param
+using ParamReader = nb::object (*)(const StateDescriptor &pkg, const std::string &key);
+
+// Readers of the param types that StateDescriptor.Param can read, by type
+std::unordered_map<std::type_index, ParamReader> &ParamReaders();
+
+// Let StateDescriptor.Param read params of type T, which must be convertible to Python
+// (bound with nb::class_ or with a type caster). Parthenon registers bool, int, Real,
+// std::string, std::size_t, std::vector of bool, int, Real and std::string, and
+// nb::object. A module registers the types of its own params after ImportParthenon,
+// e.g., RegisterParamType<MyType>().
+template <typename T>
+void RegisterParamType() {
+  ParamReaders()[std::type_index(typeid(T))] = [](const StateDescriptor &pkg,
+                                                  const std::string &key) {
+    return nb::cast(pkg.Param<T>(key));
+  };
 }
 
 void BindParameterInput(nb::module_ &m);

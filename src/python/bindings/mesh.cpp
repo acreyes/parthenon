@@ -16,13 +16,17 @@
 //========================================================================================
 // This file was made in part with generative AI.
 
+#include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstddef>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -93,7 +97,17 @@ struct BlockCoordinates {
   }
 };
 
+// F is a generic callable, such as [](auto d) { ... }, that is called with the direction
+// as a compile time constant d (d.value or decltype(d)::value is 1, 2, or 3)
 template <typename F>
+concept DirFunctor = std::invocable<F, std::integral_constant<int, 1>> &&
+                     std::invocable<F, std::integral_constant<int, 2>> &&
+                     std::invocable<F, std::integral_constant<int, 3>>;
+
+// Call f with a runtime direction (1, 2, or 3), such as the dir argument of
+// BlockCoordinates.Xc, as a compile time constant, so that f can call functions
+// templated on the direction (e.g., Coordinates_t::Xc<dir>)
+template <DirFunctor F>
 auto DispatchDir(const int dir, F &&f) {
   switch (dir) {
   case 1:
@@ -113,11 +127,11 @@ class HostVariable {
   explicit HostVariable(const std::shared_ptr<Variable<Real>> &var)
       : device_(var->data.KokkosView()) {}
 
-  // Copy device data to the host. On host-only builds the mirror aliases the device
-  // data and no copy is made.
-  void Pull() {
+  // Create the host mirror and, if copy, copy the device data to it. On host-only
+  // builds the mirror aliases the device data and no copy is made.
+  void Pull(bool copy) {
     host_ = Kokkos::create_mirror_view(Kokkos::HostSpace(), device_);
-    Kokkos::deep_copy(host_, device_);
+    if (copy) Kokkos::deep_copy(host_, device_);
   }
   void Push() { Kokkos::deep_copy(device_, host_); }
 
@@ -147,83 +161,76 @@ class HostVariable {
   typename DeviceView_t::host_mirror_type host_;
 };
 
-// Variables of a block selected by base name or metadata flags, grouped by base name
-// and then sparse ID (InvalidSparseID for dense variables)
-struct SelectedVariables {
-  std::vector<std::string> base_names;
-  std::unordered_map<std::string, std::map<int, std::shared_ptr<Variable<Real>>>> members;
-
-  void Add(const std::string &base_name) {
-    if (members.count(base_name) == 0) base_names.push_back(base_name);
-    members[base_name];
-  }
-  void Add(const std::shared_ptr<Variable<Real>> &var) {
-    Add(var->base_name());
-    members[var->base_name()][var->GetSparseID()] = var;
-  }
-};
-
-// Select the variables with the given base names (including all allocated members of
-// sparse pools) or, if names is empty, all allocated variables with all of the given
-// flags
-SelectedVariables SelectVariables(const MeshBlockData<Real> &data,
-                                  const std::optional<std::vector<std::string>> &names,
-                                  const std::vector<MetadataFlag> &flags) {
-  SelectedVariables selected;
+// The variables of a block, allocated or not, with the given base names (dense
+// variables and all members of sparse pools) or, if names is nullopt, with all of the
+// given flags
+VariableVector<Real> MatchVariables(const MeshBlockData<Real> &data,
+                                    const std::optional<std::vector<std::string>> &names,
+                                    const std::vector<MetadataFlag> &flags) {
   const auto &all_vars = data.GetVariableVector();
+  VariableVector<Real> matched;
   if (names) {
     for (const auto &name : *names) {
-      bool found = false;
-      for (const auto &var : all_vars) {
-        if (var->base_name() != name) continue;
-        found = true;
-        if (var->IsAllocated()) {
-          selected.Add(var);
-        } else if (!var->IsSparse()) {
-          throw nb::value_error(
-              ("Variable " + name + " is not allocated on this block").c_str());
-        }
-      }
-      if (!found) {
+      const auto num_matched = matched.size();
+      std::copy_if(all_vars.begin(), all_vars.end(), std::back_inserter(matched),
+                   [&](const auto &var) { return var->base_name() == name; });
+      if (matched.size() == num_matched) {
         throw nb::key_error(("No variable " + name + " on this block").c_str());
       }
-      // A sparse pool without allocated members is still in the pack
-      selected.Add(name);
     }
   } else {
-    for (const auto &var : all_vars) {
-      bool match = var->IsAllocated();
-      for (const auto &flag : flags) {
-        match = match && var->IsSet(flag);
-      }
-      if (match) selected.Add(var);
-    }
+    std::copy_if(all_vars.begin(), all_vars.end(), std::back_inserter(matched),
+                 [&](const auto &var) {
+                   return std::all_of(flags.begin(), flags.end(),
+                                      [&](const auto &flag) { return var->IsSet(flag); });
+                 });
   }
-  return selected;
+  return matched;
+}
+
+// Whether a matched variable is packed: only the allocated members of sparse pools are
+// packed, and dense variables must be allocated
+bool IsPacked(const Variable<Real> &var) {
+  if (var.IsAllocated()) return true;
+  if (!var.IsSparse()) {
+    throw nb::value_error(
+        ("Variable " + var.label() + " is not allocated on this block").c_str());
+  }
+  return false;
 }
 
 // Common implementation of packs that give Python access to variables through host
 // copies, playing the role of a SparsePack on the host. Variables are identified by
 // their base names, so a sparse pool is packed with all of its allocated members.
 // Entering the context copies the variables to the host, where they can be accessed as
-// numpy arrays; exiting copies them back to the device. HostVar provides Pull, Push,
-// and Array for one variable.
+// numpy arrays; exiting copies them back to the device. Copies can be limited to the
+// variables named in copy_in (to the host) and copy_out (to the device), e.g., to skip
+// copying in variables that are only written. HostVar provides Pull, Push, and Array for
+// one variable.
 template <typename HostVar>
 class HostPackBase {
  public:
   using Array_t = decltype(std::declval<const HostVar &>().Array(nb::handle()));
 
   void Enter() {
-    for (auto &var : vars_) {
-      var.Pull();
+    for (std::size_t v = 0; v < vars_.size(); ++v) {
+      vars_[v].Pull(copy_in_[v]);
     }
     entered_ = true;
   }
   void Exit() {
-    for (auto &var : vars_) {
-      var.Push();
+    for (std::size_t v = 0; v < vars_.size(); ++v) {
+      if (copy_out_[v]) vars_[v].Push();
     }
     entered_ = false;
+  }
+
+  // Limit the copies to the base names in copy_in and copy_out (all variables if
+  // nullopt)
+  void SetCopies(const std::optional<std::vector<std::string>> &copy_in,
+                 const std::optional<std::vector<std::string>> &copy_out) {
+    copy_in_ = Copied(copy_in);
+    copy_out_ = Copied(copy_out);
   }
 
   Array_t Get(nb::handle self, const std::string &name,
@@ -247,6 +254,8 @@ class HostPackBase {
   bool Contains(const std::string &name) const { return index_.count(name) > 0; }
 
  protected:
+  // Add a base name to the pack, keeping the order in which base names are first
+  // added. A sparse pool is in the pack even if none of its members are allocated.
   void AddBaseName(const std::string &base_name) {
     if (index_.count(base_name) == 0) base_names_.push_back(base_name);
     index_[base_name];
@@ -255,6 +264,8 @@ class HostPackBase {
     AddBaseName(base_name);
     index_[base_name][sparse_id] = vars_.size();
     vars_.push_back(std::move(var));
+    copy_in_.push_back(true);
+    copy_out_.push_back(true);
   }
 
   const HostVar &Var(const std::string &name, std::optional<int> sparse_id) const {
@@ -281,7 +292,20 @@ class HostPackBase {
     return it->second;
   }
 
+  // For each variable, whether its base name is in names (or true if nullopt)
+  std::vector<bool> Copied(const std::optional<std::vector<std::string>> &names) const {
+    std::vector<bool> copied(vars_.size(), !names);
+    for (const auto &name : names.value_or(std::vector<std::string>{})) {
+      for (const auto &[sid, v] : Members(name)) {
+        copied[v] = true;
+      }
+    }
+    return copied;
+  }
+
   std::vector<HostVar> vars_;
+  // Whether each variable is copied to the host on entry and to the device on exit
+  std::vector<bool> copy_in_, copy_out_;
   std::vector<std::string> base_names_;
   // base name -> sparse ID (InvalidSparseID for dense variables) -> index into vars_
   std::unordered_map<std::string, std::map<int, std::size_t>> index_;
@@ -293,11 +317,10 @@ class HostPack : public HostPackBase<HostVariable> {
  public:
   HostPack(MeshBlock &mb, const std::optional<std::vector<std::string>> &names,
            const std::vector<MetadataFlag> &flags) {
-    const auto selected = SelectVariables(*mb.meshblock_data.Get(), names, flags);
-    for (const auto &base_name : selected.base_names) {
-      AddBaseName(base_name);
-      for (const auto &[sid, var] : selected.members.at(base_name)) {
-        AddVariable(base_name, sid, HostVariable(var));
+    for (const auto &var : MatchVariables(*mb.meshblock_data.Get(), names, flags)) {
+      AddBaseName(var->base_name());
+      if (IsPacked(*var)) {
+        AddVariable(var->base_name(), var->GetSparseID(), HostVariable(var));
       }
     }
   }
@@ -315,21 +338,22 @@ class HostMeshVariable {
   using Unmanaged4D_t = Kokkos::View<Real ****, Kokkos::LayoutRight, MemSpace_t,
                                      Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
 
-  // Row of the buffer holding one block, and the data of that block with the same shape
-  auto Row(std::size_t row) const {
-    return Kokkos::subview(buffer_, row, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL,
+  // The part of the buffer holding the b-th block of the variable, and the data of that
+  // block with the same shape
+  auto BlockView(std::size_t b) const {
+    return Kokkos::subview(buffer_, b, Kokkos::ALL, Kokkos::ALL, Kokkos::ALL,
                            Kokkos::ALL);
   }
-  Unmanaged4D_t BlockData(std::size_t row) const {
-    return Unmanaged4D_t(block_views_[row].data(), buffer_.extent(1), buffer_.extent(2),
+  Unmanaged4D_t BlockData(std::size_t b) const {
+    return Unmanaged4D_t(block_views_[b].data(), buffer_.extent(1), buffer_.extent(2),
                          buffer_.extent(3), buffer_.extent(4));
   }
 
  public:
-  // rows holds the index of each block in the MeshData and the variable on that block
+  // blocks holds the index of each block in the MeshData and the variable on that block
   explicit HostMeshVariable(
-      const std::vector<std::pair<int, std::shared_ptr<Variable<Real>>>> &rows) {
-    for (const auto &[block, var] : rows) {
+      const std::vector<std::pair<int, std::shared_ptr<Variable<Real>>>> &blocks) {
+    for (const auto &[block, var] : blocks) {
       blocks_.push_back(block);
       block_views_.push_back(var->data.KokkosView());
     }
@@ -347,17 +371,18 @@ class HostMeshVariable {
                  v.extent(rank - 1));
   }
 
-  void Pull() {
-    for (std::size_t row = 0; row < blocks_.size(); ++row) {
-      Kokkos::deep_copy(Row(row), BlockData(row));
-    }
+  void Pull(bool copy) {
     host_ = Kokkos::create_mirror_view(Kokkos::HostSpace(), buffer_);
+    if (!copy) return;
+    for (std::size_t b = 0; b < blocks_.size(); ++b) {
+      Kokkos::deep_copy(BlockView(b), BlockData(b));
+    }
     Kokkos::deep_copy(host_, buffer_);
   }
   void Push() {
     Kokkos::deep_copy(buffer_, host_);
-    for (std::size_t row = 0; row < blocks_.size(); ++row) {
-      Kokkos::deep_copy(BlockData(row), Row(row));
+    for (std::size_t b = 0; b < blocks_.size(); ++b) {
+      Kokkos::deep_copy(BlockData(b), BlockView(b));
     }
   }
 
@@ -387,26 +412,19 @@ class HostMeshPack : public HostPackBase<HostMeshVariable> {
  public:
   HostMeshPack(MeshData<Real> &md, const std::optional<std::vector<std::string>> &names,
                const std::vector<MetadataFlag> &flags) {
-    // base name -> sparse ID -> (block index, variable) for the blocks it is allocated on
-    std::vector<std::string> base_names;
-    std::unordered_map<
-        std::string,
-        std::map<int, std::vector<std::pair<int, std::shared_ptr<Variable<Real>>>>>>
-        rows;
-    for (int b = 0; b < md.NumBlocks(); ++b) {
-      const auto selected = SelectVariables(*md.GetBlockData(b), names, flags);
-      for (const auto &base_name : selected.base_names) {
-        if (rows.count(base_name) == 0) base_names.push_back(base_name);
-        auto &members = rows[base_name];
-        for (const auto &[sid, var] : selected.members.at(base_name)) {
-          members[sid].emplace_back(b, var);
-        }
+    if (md.NumBlocks() == 0) return;
+    // All blocks of a MeshData have the same variables, so they are matched once, on the
+    // first block. Dense variables are on every block, while members of sparse pools
+    // are only packed on the blocks they are allocated on.
+    for (const auto &var : MatchVariables(*md.GetBlockData(0), names, flags)) {
+      AddBaseName(var->base_name());
+      std::vector<std::pair<int, std::shared_ptr<Variable<Real>>>> blocks;
+      for (int b = 0; b < md.NumBlocks(); ++b) {
+        auto block_var = md.GetBlockData(b)->GetVarPtr(var->label());
+        if (IsPacked(*block_var)) blocks.emplace_back(b, block_var);
       }
-    }
-    for (const auto &base_name : base_names) {
-      AddBaseName(base_name);
-      for (const auto &[sid, var_rows] : rows.at(base_name)) {
-        AddVariable(base_name, sid, HostMeshVariable(var_rows));
+      if (!blocks.empty()) {
+        AddVariable(var->base_name(), var->GetSparseID(), HostMeshVariable(blocks));
       }
     }
   }
@@ -607,14 +625,22 @@ void BindMesh(nb::module_ &m) {
       .def(
           "pack",
           [](MeshBlock &self, std::optional<std::vector<std::string>> names,
-             const std::vector<MetadataFlag> &flags) {
-            return HostPack(self, names, flags);
+             const std::vector<MetadataFlag> &flags,
+             std::optional<std::vector<std::string>> copy_in,
+             std::optional<std::vector<std::string>> copy_out) {
+            HostPack pack(self, names, flags);
+            pack.SetCopies(copy_in, copy_out);
+            return pack;
           },
           nb::arg("names") = nb::none(), nb::arg("flags") = std::vector<MetadataFlag>{},
+          nb::kw_only(), nb::arg("copy_in") = nb::none(),
+          nb::arg("copy_out") = nb::none(),
           "Pack variables of this block for access on the host. Packs the variables "
           "with the given base names (including all allocated members of sparse "
           "pools) or, if names is None, all allocated variables with all of the given "
-          "flags.");
+          "flags. Only the variables with base names in copy_in are copied to the host "
+          "on entry, and only those in copy_out are copied back on exit (default: all). "
+          "The arrays of variables that are not copied in are uninitialized.");
 
   using MD = MeshData<Real>;
   nb::class_<MD>(m, "MeshData", "The data of a set of blocks (a partition of the mesh).")
@@ -660,15 +686,21 @@ void BindMesh(nb::module_ &m) {
       .def(
           "pack",
           [](MD &self, std::optional<std::vector<std::string>> names,
-             const std::vector<MetadataFlag> &flags) {
-            return HostMeshPack(self, names, flags);
+             const std::vector<MetadataFlag> &flags,
+             std::optional<std::vector<std::string>> copy_in,
+             std::optional<std::vector<std::string>> copy_out) {
+            HostMeshPack pack(self, names, flags);
+            pack.SetCopies(copy_in, copy_out);
+            return pack;
           },
           nb::arg("names") = nb::none(), nb::arg("flags") = std::vector<MetadataFlag>{},
+          nb::kw_only(), nb::arg("copy_in") = nb::none(),
+          nb::arg("copy_out") = nb::none(),
           "Pack variables of all blocks for access on the host as arrays indexed "
           "[block, component, k, j, i] that are contiguous over all blocks. Packs the "
           "variables with the given base names (including all allocated members of "
           "sparse pools) or, if names is None, all allocated variables with all of the "
-          "given flags.");
+          "given flags. copy_in and copy_out limit the copies as for MeshBlock.pack.");
 
   nb::class_<Mesh>(m, "Mesh")
       .def_ro("ndim", &Mesh::ndim)

@@ -22,7 +22,9 @@
 #include <utility>
 #include <variant>
 
+#include "outputs/io_wrapper.hpp"
 #include "parameter_input.hpp"
+#include "parthenon_mpi.hpp"
 #include "parthenon_nanobind.hpp"
 
 namespace parthenon {
@@ -49,6 +51,29 @@ ParamValue ToParamValue(const PyParamValue &value) {
   return UnresolvedString(nb::str(nb::float_(std::get<Real>(value))).c_str());
 }
 
+// Add the parameters of an input file to pin. Once MPI is initialized, this is
+// collective: rank 0 reads the file and broadcasts it, as in ParameterInput(filename).
+// Before that (e.g., when parthenon.cli reads the input file before ParthenonInitEnv),
+// every rank reads the file.
+void LoadFile(ParameterInput &pin, const std::string &filename) {
+  if (!std::ifstream(filename)) {
+    throw nb::value_error(("Cannot open input file " + filename).c_str());
+  }
+  int mpi_initialized = 0;
+#ifdef MPI_PARALLEL
+  PARTHENON_MPI_CHECK(MPI_Initialized(&mpi_initialized));
+#endif
+  if (mpi_initialized) {
+    IOWrapper infile;
+    infile.Open(filename.c_str(), IOWrapper::FileMode::read);
+    pin.LoadFromFile(infile);
+    infile.Close();
+  } else {
+    std::ifstream is(filename);
+    pin.LoadFromStream(is);
+  }
+}
+
 std::pair<std::string, std::string> SplitPath(const std::string &path) {
   const auto pos = path.rfind('/');
   if (pos == std::string::npos) {
@@ -66,17 +91,10 @@ void BindParameterInput(nb::module_ &m) {
                  "Parameters may be added (add, load_string, load_file) until the first "
                  "time a value is read, after which parsing is finalized.")
       .def(nb::init<>())
-      .def(
-          "load_file",
-          [](PI &self, const std::string &filename) {
-            // Read with a plain stream rather than ParameterInput(filename), which
-            // uses MPI and so cannot be used before ParthenonInitEnv.
-            std::ifstream is(filename);
-            if (!is)
-              throw nb::value_error(("Cannot open input file " + filename).c_str());
-            self.LoadFromStream(is);
-          },
-          nb::arg("filename"), "Add parameters from a Parthenon input file.")
+      .def("load_file", &LoadFile, nb::arg("filename"),
+           "Add parameters from a Parthenon input file. Once MPI is initialized, this "
+           "must be called on all ranks: rank 0 reads the file and broadcasts it. "
+           "Before that, each rank reads the file.")
       .def(
           "load_string",
           [](PI &self, const std::string &input) {

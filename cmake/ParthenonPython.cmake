@@ -24,7 +24,7 @@
 #   [PYTHON_SOURCES <files>...]
 #   [LINK_LIBRARIES <libraries>...]
 #   [OUTPUT_DIRECTORY <dir>]
-#   [STUBS]
+#   [NO_STUBS]
 #   [INSTALL_DESTINATION <dir>])
 #
 # Builds the importable Python package <package> in <dir> (OUTPUT_DIRECTORY, default
@@ -44,17 +44,20 @@
 # which <package>.parthenon re-exports. PYTHON_SOURCES are copied into the top level of
 # the package.
 #
-# With STUBS, type stubs for the extension module (<name>/__init__.pyi and
-# <name>/parthenon.pyi) and a py.typed marker are generated in the package with
-# nanobind's stubgen after the module is built. With INSTALL_DESTINATION, the package is
-# installed to that directory.
+# Type stubs for the extension module (<name>/__init__.pyi and <name>/parthenon.pyi) and
+# a py.typed marker are generated in the package with nanobind's stubgen after the
+# module is built. stubgen imports the module, so builds that cannot load it on the
+# build host (e.g., when cross compiling, or when a GPU driver library is missing)
+# should pass NO_STUBS. With INSTALL_DESTINATION, the whole package (the Python files,
+# the extension module, the parthenon package and the stubs) is installed to that
+# directory.
 #
 # Parthenon and Kokkos are linked into the module, so they must be compiled as position
 # independent code. Only one module built this way should be loaded in a Python
 # process, since each one contains its own copy of Parthenon and Kokkos.
 
 function(parthenon_add_python_module name)
-  cmake_parse_arguments(ARG "STUBS" "PACKAGE;OUTPUT_DIRECTORY;INSTALL_DESTINATION"
+  cmake_parse_arguments(ARG "NO_STUBS" "PACKAGE;OUTPUT_DIRECTORY;INSTALL_DESTINATION"
                         "SOURCES;PYTHON_SOURCES;LINK_LIBRARIES" ${ARGN})
   if (NOT ARG_PACKAGE)
     message(FATAL_ERROR "parthenon_add_python_module(${name}): PACKAGE is required")
@@ -105,7 +108,7 @@ from ..${name}.parthenon import *  # noqa: F401,F403\n")
   add_custom_target(${name}_python ALL DEPENDS ${_copies})
   add_dependencies(${name} ${name}_python)
 
-  if (ARG_STUBS)
+  if (NOT ARG_NO_STUBS)
     nanobind_add_stub(${name}_stubs
       MODULE ${ARG_PACKAGE}.${name}
       RECURSIVE

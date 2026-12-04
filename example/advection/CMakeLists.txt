@@ -12,7 +12,7 @@
 #=========================================================================================
 
 get_property(DRIVER_LIST GLOBAL PROPERTY DRIVERS_USED_IN_TESTS)
-if( "advection-example" IN_LIST DRIVER_LIST OR "advection-example-py" IN_LIST DRIVER_LIST
+if( "advection-example" IN_LIST DRIVER_LIST OR "run_advection.py" IN_LIST DRIVER_LIST
     OR NOT PARTHENON_DISABLE_EXAMPLES)
   # The package, driver, and app inputs are shared by the C++ executable and the Python
   # module
