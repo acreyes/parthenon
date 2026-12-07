@@ -16,7 +16,11 @@
 //========================================================================================
 // This file was made in part with generative AI.
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -326,4 +330,93 @@ TEST_CASE("Duplicate output component names fail metadata generation",
   auto vars = parthenon::GetAnyVariables(pmbd->GetVariableVector(),
                                          {parthenon::Metadata::Independent});
   REQUIRE_THROWS(VarInfo::GetAll(vars, pmb->cellbounds, pmb->f_cellbounds));
+}
+
+namespace {
+// Face coordinates of nblocks blocks with nx + 1 faces each, non-uniform and different
+// per block, in the layout ComputeCoords returns
+std::vector<Real> FaceCoords(int nblocks, int nx, Real scale) {
+  std::vector<Real> x;
+  for (int b = 0; b < nblocks; ++b) {
+    for (int i = 0; i <= nx; ++i) {
+      x.push_back(scale * (b + i * i * 0.25));
+    }
+  }
+  return x;
+}
+} // namespace
+
+TEST_CASE("Single-grid XDMF points and connectivity", "[OutputUtils][XDMF]") {
+  const int nblocks = 3;
+  for (const int ndim : {2, 3}) {
+    const XdmfGridShape shape{ndim, 4, 3, ndim > 2 ? 2 : 1};
+    const auto x = FaceCoords(nblocks, shape.nx1, 1.0);
+    const auto y = FaceCoords(nblocks, shape.nx2, 2.0);
+    const auto z = FaceCoords(nblocks, shape.nx3, 3.0);
+    const std::size_t P = shape.NodesPerBlock();
+    const std::size_t C = shape.CellsPerBlock();
+    REQUIRE(P == std::size_t((shape.nx1 + 1) * (shape.nx2 + 1) * (ndim > 2 ? 3 : 1)));
+    REQUIRE(C == std::size_t(shape.nx1 * shape.nx2 * shape.nx3));
+
+    std::vector<Real> px, py, pz;
+    ComputeXdmfPoints(shape, x, y, z, px, py, pz);
+
+    THEN("Points are each block's lattice of face coordinates, in k, j, i order") {
+      REQUIRE(px.size() == nblocks * P);
+      REQUIRE(pz.size() == (ndim > 2 ? nblocks * P : 0));
+      std::size_t n = 0;
+      for (int b = 0; b < nblocks; ++b) {
+        for (int k = 0; k < shape.NodesK(); ++k) {
+          for (int j = 0; j < shape.NodesJ(); ++j) {
+            for (int i = 0; i < shape.NodesI(); ++i, ++n) {
+              REQUIRE(px[n] == x[b * (shape.nx1 + 1) + i]);
+              REQUIRE(py[n] == y[b * (shape.nx2 + 1) + j]);
+              if (ndim > 2) REQUIRE(pz[n] == z[b * (shape.nx3 + 1) + k]);
+            }
+          }
+        }
+      }
+    }
+
+    THEN("Cells use their own block's points and are positively oriented") {
+      const int64_t first_node = 1000;
+      const auto conn = ComputeXdmfConnectivity<int64_t>(shape, nblocks, first_node);
+      const int npc = shape.NodesPerCell();
+      REQUIRE(conn.size() == nblocks * C * npc);
+      for (std::size_t c = 0; c < nblocks * C; ++c) {
+        const int64_t lo = first_node + (c / C) * P;
+        std::vector<std::array<Real, 3>> v;
+        for (int m = 0; m < npc; ++m) {
+          const int64_t node = conn[c * npc + m];
+          REQUIRE(node >= lo);
+          REQUIRE(node < lo + static_cast<int64_t>(P));
+          const auto p = node - first_node;
+          v.push_back({px[p], py[p], ndim > 2 ? pz[p] : 0.0});
+        }
+        auto edge = [&](int m, int d) { return v[m][d] - v[0][d]; };
+        if (ndim == 2) {
+          // corners 0, 1, 2 counterclockwise
+          REQUIRE(edge(1, 0) * edge(2, 1) - edge(1, 1) * edge(2, 0) > 0);
+        } else {
+          // edges along i (corner 1), j (corner 3) and k (corner 4) are right-handed
+          const Real vol =
+              edge(1, 0) * (edge(3, 1) * edge(4, 2) - edge(3, 2) * edge(4, 1)) -
+              edge(1, 1) * (edge(3, 0) * edge(4, 2) - edge(3, 2) * edge(4, 0)) +
+              edge(1, 2) * (edge(3, 0) * edge(4, 1) - edge(3, 1) * edge(4, 0));
+          REQUIRE(vol > 0);
+        }
+      }
+      // int32 gives the same indices
+      const auto conn32 = ComputeXdmfConnectivity<int32_t>(
+          shape, nblocks, static_cast<int32_t>(first_node));
+      REQUIRE(std::equal(conn.begin(), conn.end(), conn32.begin()));
+    }
+  }
+
+  THEN("Connectivity switches to 64-bit indices when node indices pass int32") {
+    const XdmfGridShape shape{3, 16, 16, 16};
+    const std::size_t max_blocks = std::numeric_limits<int32_t>::max() / 17 / 17 / 17;
+    REQUIRE(!shape.NeedsInt64(max_blocks));
+    REQUIRE(shape.NeedsInt64(max_blocks + 1));
+  }
 }

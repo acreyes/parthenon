@@ -184,6 +184,10 @@ class OpenPMDOutput : public OutputType {
 };
 
 #ifdef ENABLE_HDF5
+namespace OutputUtils {
+struct XdmfGridShape;
+} // namespace OutputUtils
+
 //----------------------------------------------------------------------------------------
 //! \class PHDF5Output
 //  \brief derived OutputType class for Athena HDF5 files or restart dumps
@@ -208,6 +212,9 @@ class PHDF5Output : public OutputType {
                          hsize_t max_blocks_global) const;
   void WriteLevelsAndLocs_(Mesh *pm, hid_t file, const HDF5::H5P &pl, hsize_t offset,
                            hsize_t max_blocks_global) const;
+  void WriteXdmfMesh_(Mesh *pm, const OutputUtils::XdmfGridShape &shape,
+                      const IndexDomain &domain, hid_t file, const HDF5::H5P &pl,
+                      hsize_t offset, hsize_t max_blocks_global, bool write_points) const;
   void WriteSparseInfo_(Mesh *pm, hbool_t *sparse_allocated,
                         const std::vector<int> &dealloc_count,
                         const std::vector<std::string> &sparse_names, hsize_t num_sparse,

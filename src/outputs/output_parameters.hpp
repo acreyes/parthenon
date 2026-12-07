@@ -65,6 +65,8 @@ struct OutputParameters {
   int hdf5_compression_level = 5;
   bool write_xdmf = false;
   bool write_swarm_xdmf = false;
+  // Describe a dump as one unstructured XDMF grid instead of one grid per block
+  bool xdmf_single_grid = false;
   DumpOutputMode mode = DumpOutputMode::Unspecified;
 
   // These change after initialization, the other parameters do not.

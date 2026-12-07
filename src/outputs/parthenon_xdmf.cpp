@@ -63,7 +63,13 @@ static void writeXdmfSlabVariableRef(std::ofstream &fid, const std::string &name
                                      const int &num_components, int &ndims, hsize_t *dims,
                                      const int nx3, const int nx2, const int nx1,
                                      const bool do_lowerd, const bool isVector,
-                                     MetadataFlag where);
+                                     MetadataFlag where, const int precision);
+static void WriteDocumentHeader(std::ofstream &xdmf, SimTime *tm,
+                                const std::string &grid_type);
+static void WriteDocumentFooter(std::ofstream &xdmf);
+static void WriteSingleGrid(std::ofstream &xdmf, const std::string &hdfFile, Mesh *pm,
+                            IndexDomain domain, const XdmfGridShape &shape,
+                            const std::vector<VarInfo> &var_list, const int precision);
 static std::string ParticlePositionRef(const std::string &prefix,
                                        const std::string &swmname,
                                        const std::string &varname,
@@ -86,8 +92,7 @@ static std::string LocationToStringRef(MetadataFlag where);
 
 void genXDMF(std::string hdfFile, Mesh *pm, SimTime *tm, IndexDomain domain, int nx1,
              int nx2, int nx3, const std::vector<VarInfo> &var_list,
-             const AllSwarmInfo &all_swarm_info, const bool mesh_xdmf,
-             const bool swarm_xdmf) {
+             const AllSwarmInfo &all_swarm_info, const OutputParameters &params) {
   using namespace HDF5;
   using namespace OutputUtils;
   using namespace impl;
@@ -99,7 +104,16 @@ void genXDMF(std::string hdfFile, Mesh *pm, SimTime *tm, IndexDomain domain, int
     return;
   }
 
-  if (mesh_xdmf) {
+  // Precision of the variable datasets, including a coordinates field
+  const int precision = params.single_precision_output ? 4 : 8;
+
+  if (params.write_xdmf && params.xdmf_single_grid) {
+    std::ofstream xdmf(hdfFile + ".xdmf", std::ofstream::trunc);
+    WriteDocumentHeader(xdmf, tm, "Uniform");
+    WriteSingleGrid(xdmf, hdfFile, pm, domain, XdmfGridShape{pm->ndim, nx1, nx2, nx3},
+                    var_list, precision);
+    WriteDocumentFooter(xdmf);
+  } else if (params.write_xdmf) {
     std::string filename_aux = hdfFile + ".xdmf";
     std::ofstream xdmf;
     hsize_t dims[H5_NDIM] = {0}; // zero-initialized
@@ -125,18 +139,7 @@ void genXDMF(std::string hdfFile, Mesh *pm, SimTime *tm, IndexDomain domain, int
     // open file
     xdmf = std::ofstream(filename_aux.c_str(), std::ofstream::trunc);
 
-    // Write header
-    xdmf << R"(<?xml version="1.0" ?>)" << std::endl;
-    xdmf << R"(<!DOCTYPE Xdmf SYSTEM "Xdmf.dtd">)" << std::endl;
-    xdmf << R"(<Xdmf Version="3.0">)" << std::endl;
-    xdmf << R"(<Information Name="TimeVaryingMetaData" Value="True"/>)" << std::endl;
-    xdmf << "  <Domain>" << std::endl;
-    xdmf << R"(  <Grid Name="Mesh" GridType="Collection">)" << std::endl;
-    if (tm != nullptr) {
-      xdmf << R"(    <Information Name="Cycle" Value=")" << tm->ncycle << R"("/>)"
-           << std::endl;
-      xdmf << R"(    <Time Value=")" << tm->time << R"("/>)" << std::endl;
-    }
+    WriteDocumentHeader(xdmf, tm, "Collection");
 
     // Now write Grid for each block
     int ndim;
@@ -183,7 +186,7 @@ void genXDMF(std::string hdfFile, Mesh *pm, SimTime *tm, IndexDomain domain, int
                       dimstring.c_str(), ib, d, nx3 + (nx3 > 1), nx2 + (nx2 > 1),
                       nx1 + (nx1 > 1))
                << stringXdmfArrayRef("          ", hdfFile + ":/", coords_it->label, dims,
-                                     ndim, "Float", 8)
+                                     ndim, "Float", precision)
                << "        </DataItem>\n";
         }
       } else {
@@ -210,38 +213,24 @@ void genXDMF(std::string hdfFile, Mesh *pm, SimTime *tm, IndexDomain domain, int
         writeXdmfSlabVariableRef(xdmf, vinfo.label, vinfo.component_labels, hdfFile, ib,
                                  num_components, ndim, dims, dims[ndim - 3],
                                  dims[ndim - 2], dims[ndim - 1], output_coords || is_2d,
-                                 vinfo.is_vector, vinfo.where);
+                                 vinfo.is_vector, vinfo.where, precision);
       }
       xdmf << "    </Grid>" << std::endl;
     }
 
-    // Cleanup
-    xdmf << "    </Grid>" << std::endl;
-    xdmf << "  </Domain>" << std::endl;
-    xdmf << "</Xdmf>" << std::endl;
+    WriteDocumentFooter(xdmf);
     xdmf.close();
   }
 
   // Particles are defined as their own "mesh"
-  if (swarm_xdmf && all_swarm_info.all_info.size() > 0) {
+  if (params.write_swarm_xdmf && all_swarm_info.all_info.size() > 0) {
     std::string sfilename_aux = hdfFile + ".swarm.xdmf";
     std::ofstream pxdmf;
 
     // open file
     pxdmf = std::ofstream(sfilename_aux.c_str(), std::ofstream::trunc);
 
-    // Write header
-    pxdmf << R"(<?xml version="1.0" ?>)" << std::endl;
-    pxdmf << R"(<!DOCTYPE Xdmf SYSTEM "Xdmf.dtd">)" << std::endl;
-    pxdmf << R"(<Xdmf Version="3.0">)" << std::endl;
-    pxdmf << R"(<Information Name="TimeVaryingMetaData" Value="True"/>)" << std::endl;
-    pxdmf << "  <Domain>" << std::endl;
-    pxdmf << R"(  <Grid Name="Mesh" GridType="Collection">)" << std::endl;
-    if (tm != nullptr) {
-      pxdmf << R"(    <Information Name="Cycle" Value=")" << tm->ncycle << R"("/>)"
-            << std::endl;
-      pxdmf << R"(    <Time Value=")" << tm->time << R"("/>)" << std::endl;
-    }
+    WriteDocumentHeader(pxdmf, tm, "Collection");
 
     for (const auto &[swmname, swminfo] : all_swarm_info.all_info) {
       pxdmf << StringPrintf("    <Grid GridType=\"Uniform\" Name=\"%s\">\n"
@@ -273,10 +262,7 @@ void genXDMF(std::string hdfFile, Mesh *pm, SimTime *tm, IndexDomain domain, int
       pxdmf << "    </Grid>" << std::endl;
     }
 
-    // Cleanup
-    pxdmf << "    </Grid>" << std::endl;
-    pxdmf << "  </Domain>" << std::endl;
-    pxdmf << "</Xdmf>" << std::endl;
+    WriteDocumentFooter(pxdmf);
     pxdmf.close();
   }
 }
@@ -314,7 +300,7 @@ static void writeXdmfSlabVariableRef(std::ofstream &fid, const std::string &name
                                      const int &num_components, int &ndims, hsize_t *dims,
                                      const int nx3, const int nx2, const int nx1,
                                      const bool do_lowerd, const bool isVector,
-                                     MetadataFlag where) {
+                                     MetadataFlag where, const int precision) {
   // writes a slab reference to file
   std::vector<std::string> names;
   int nentries = 1;
@@ -364,7 +350,7 @@ static void writeXdmfSlabVariableRef(std::ofstream &fid, const std::string &name
         << prefix << "      1 " << nx3 << " " << nx2 << " " << nx1 << "\n"
         << prefix << "    </DataItem>" << std::endl;
     writeXdmfArrayRef(fid, prefix + "    ", hdfFile + ":/", name, dims, ndims, "Float",
-                      8);
+                      precision);
     fid << prefix << "  "
         << "</DataItem>" << std::endl;
     fid << prefix << "</Attribute>" << std::endl;
@@ -394,7 +380,7 @@ static void writeXdmfSlabVariableRef(std::ofstream &fid, const std::string &name
           << "1 1 " << nx3 << " " << nx2 << " " << nx1 << "\n"
           << prefix << "    </DataItem>" << std::endl;
       writeXdmfArrayRef(fid, prefix + "    ", hdfFile + ":/", name, dims, ndims, "Float",
-                        8);
+                        precision);
       fid << prefix << "  "
           << "</DataItem>" << std::endl;
       fid << prefix << "</Attribute>" << std::endl;
@@ -402,6 +388,135 @@ static void writeXdmfSlabVariableRef(std::ofstream &fid, const std::string &name
   }
   // TODO(BRR) Support tensor dims 2 and 3
 }
+// Writes everything before the grids: the XML header, the opening of the outermost grid
+// and the cycle and time.
+static void WriteDocumentHeader(std::ofstream &xdmf, SimTime *tm,
+                                const std::string &grid_type) {
+  xdmf << R"(<?xml version="1.0" ?>)" << std::endl;
+  xdmf << R"(<!DOCTYPE Xdmf SYSTEM "Xdmf.dtd">)" << std::endl;
+  xdmf << R"(<Xdmf Version="3.0">)" << std::endl;
+  xdmf << R"(<Information Name="TimeVaryingMetaData" Value="True"/>)" << std::endl;
+  xdmf << "  <Domain>" << std::endl;
+  xdmf << R"(  <Grid Name="Mesh" GridType=")" << grid_type << R"(">)" << std::endl;
+  if (tm != nullptr) {
+    xdmf << R"(    <Information Name="Cycle" Value=")" << tm->ncycle << R"("/>)"
+         << std::endl;
+    xdmf << R"(    <Time Value=")" << tm->time << R"("/>)" << std::endl;
+  }
+}
+
+static void WriteDocumentFooter(std::ofstream &xdmf) {
+  xdmf << "    </Grid>" << std::endl;
+  xdmf << "  </Domain>" << std::endl;
+  xdmf << "</Xdmf>" << std::endl;
+}
+
+static std::string JoinDims(const std::vector<hsize_t> &dims) {
+  std::string out;
+  for (const auto d : dims) {
+    out += (out.empty() ? "" : " ") + std::to_string(d);
+  }
+  return out;
+}
+
+// A HyperSlab over all blocks of a dataset with shape (nb, [ncomp], nk, nj, ni), picking
+// component `comp` when the dataset has a component dimension.
+static std::string AllBlocksSlab(const std::string &prefix, const std::string &hdfFile,
+                                 const std::string &dataset, const hsize_t *dims,
+                                 const int ndims, const int comp, const int precision) {
+  const bool has_comp = ndims == 5;
+  std::vector<hsize_t> start(ndims, 0), stride(ndims, 1), count(dims, dims + ndims);
+  // Result shape: blocks then the spatial dimensions that are not 1
+  std::vector<hsize_t> result = {dims[0]};
+  for (int d = ndims - 3; d < ndims; ++d) {
+    if (dims[d] > 1) result.push_back(dims[d]);
+  }
+  if (has_comp) {
+    start[1] = comp;
+    count[1] = 1;
+  }
+  return prefix + R"(<DataItem ItemType="HyperSlab" Dimensions=")" + JoinDims(result) +
+         "\">\n" + prefix + R"(  <DataItem Dimensions="3 )" + std::to_string(ndims) +
+         R"(" NumberType="Int" Format="XML">)" + "\n" + prefix + "    " +
+         JoinDims(start) + "\n" + prefix + "    " + JoinDims(stride) + "\n" + prefix +
+         "    " + JoinDims(count) + "\n" + prefix + "  </DataItem>\n" +
+         stringXdmfArrayRef(prefix + "  ", hdfFile + ":/", dataset, dims, ndims, "Float",
+                            precision) +
+         prefix + "</DataItem>\n";
+}
+
+// The whole dump as one Unstructured grid. Points and connectivity are the /XdmfMesh
+// datasets written by PHDF5Output::WriteXdmfMesh_, and each variable component is one
+// HyperSlab over all blocks of its dataset.
+static void WriteSingleGrid(std::ofstream &xdmf, const std::string &hdfFile, Mesh *pm,
+                            IndexDomain domain, const XdmfGridShape &shape,
+                            const std::vector<VarInfo> &var_list, const int precision) {
+  const hsize_t nb = pm->nbtotal;
+  const hsize_t num_points = nb * shape.NodesPerBlock();
+  const hsize_t num_cells = nb * shape.CellsPerBlock();
+  // Dataset shape: blocks, then FillShape fills the rest
+  hsize_t dims[HDF5::H5_NDIM] = {nb};
+
+  // Topology
+  const hsize_t conn_dims[2] = {num_cells, static_cast<hsize_t>(shape.NodesPerCell())};
+  xdmf << R"(    <Topology TopologyType=")"
+       << (shape.ndim > 2 ? "Hexahedron" : "Quadrilateral") << R"(" NumberOfElements=")"
+       << num_cells << "\">\n"
+       << stringXdmfArrayRef("      ", hdfFile + ":/XdmfMesh/", "Connectivity", conn_dims,
+                             2, "Int", shape.NeedsInt64(nb) ? 8 : 4)
+       << "    </Topology>\n";
+
+  // Geometry: a coordinates field on the node lattice, or the /XdmfMesh points
+  auto coords_it = std::find_if(var_list.begin(), var_list.end(), [&](const auto &v) {
+    return v.is_coordinate_field && shape.IsNodeLattice(v, domain);
+  });
+  if (coords_it != var_list.end()) {
+    const int ndim = coords_it->FillShape<hsize_t>(domain, &(dims[1])) + 1;
+    xdmf << R"(    <Geometry GeometryType="X_Y_Z">)" << "\n";
+    for (int d = 0; d < 3; ++d) {
+      xdmf << AllBlocksSlab("      ", hdfFile, coords_it->label, dims, ndim, d,
+                            precision);
+    }
+  } else if (shape.ndim > 2) {
+    xdmf << R"(    <Geometry GeometryType="X_Y_Z">)" << "\n";
+    for (const std::string dir : {"X", "Y", "Z"}) {
+      xdmf << stringXdmfArrayRef("      ", hdfFile + ":/XdmfMesh/", dir, &num_points, 1,
+                                 "Float", sizeof(Real));
+    }
+  } else {
+    const hsize_t xy_dims[2] = {num_points, 2};
+    xdmf << R"(    <Geometry GeometryType="XY">)" << "\n"
+         << stringXdmfArrayRef("      ", hdfFile + ":/XdmfMesh/", "XY", xy_dims, 2,
+                               "Float", sizeof(Real));
+  }
+  xdmf << "    </Geometry>\n";
+
+  // Variables. The same ones as the per-block grids, except node variables that are
+  // not on the lattice.
+  for (const auto &vinfo : var_list) {
+    if (coords_it != var_list.end() && vinfo.is_coordinate_field) continue;
+    const bool is_cell = vinfo.where == MetadataFlag({Metadata::Cell});
+    const bool is_node = vinfo.where == MetadataFlag({Metadata::Node});
+    if (!is_cell && !is_node) continue;
+    if (is_node && !shape.IsNodeLattice(vinfo, domain)) {
+      PARTHENON_WARN("Node variable " + vinfo.label +
+                     " does not have one value per node of the output domain. It is "
+                     "left out of the single-grid XDMF file.");
+      continue;
+    }
+    const int ndim = vinfo.FillShape<hsize_t>(domain, &(dims[1])) + 1;
+    // block dimension + 3 spatial, plus one for a rank 1 tensor
+    if (ndim > 5) continue;
+    const int ncomp = (ndim == 5) ? dims[1] : 1;
+    for (int c = 0; c < ncomp; ++c) {
+      xdmf << R"(    <Attribute Name=")" << vinfo.component_labels[c]
+           << LocationToStringRef(vinfo.where) << ">\n"
+           << AllBlocksSlab("      ", hdfFile, vinfo.label, dims, ndim, c, precision)
+           << "    </Attribute>\n";
+    }
+  }
+}
+
 static std::string ParticlePositionRef(const std::string &prefix,
                                        const std::string &swmname,
                                        const std::string &varname,

@@ -21,6 +21,7 @@ import sys
 import os
 import utils.test_case
 import h5py
+import xml.etree.ElementTree as ET
 
 # To prevent littering up imported folders with .pyc files or __pycache_ folder
 sys.dont_write_bytecode = True
@@ -53,15 +54,41 @@ class TestCase(utils.test_case.TestCaseAbs):
                 "parthenon/time/integrator=rk1",
                 "Advection/cfl=0.3",
             ]
-        # Same as step 1 but shortened for calculating coverage
+        # Single-grid XDMF, 2D with ghost zones
         elif step == 3:
+            parameters.driver_cmd_line_args = [
+                "parthenon/job/problem_id=advection_2d_single_grid",
+                "parthenon/mesh/nx1=64",
+                "parthenon/time/tlim=0.01",
+                "parthenon/output0/xdmf_single_grid=true",
+                "parthenon/output0/ghost_zones=true",
+            ]
+        # Single-grid XDMF, 3D in single precision
+        elif step == 4:
+            parameters.driver_cmd_line_args = [
+                "parthenon/job/problem_id=advection_3d_single_grid",
+                "parthenon/mesh/numlevel=2",
+                "parthenon/mesh/nx1=32",
+                "parthenon/meshblock/nx1=8",
+                "parthenon/mesh/nx2=32",
+                "parthenon/meshblock/nx2=8",
+                "parthenon/mesh/nx3=32",
+                "parthenon/meshblock/nx3=8",
+                "parthenon/time/integrator=rk1",
+                "Advection/cfl=0.3",
+                "parthenon/time/tlim=0.01",
+                "parthenon/output0/xdmf_single_grid=true",
+                "parthenon/output0/single_precision_output=true",
+            ]
+        # Same as step 1 but shortened for calculating coverage
+        elif step == 5:
             parameters.coverage_status = "only-coverage"
             parameters.driver_cmd_line_args = [
                 "parthenon/mesh/nx1=64",
                 "parthenon/time/tlim=0.01",
             ]
         # Same as step 2 but shortened for calculating coverage
-        elif step == 4:
+        elif step == 6:
             parameters.coverage_status = "only-coverage"
             parameters.driver_cmd_line_args = [
                 "parthenon/job/problem_id=advection_3d",  # change name for new outputs
@@ -273,4 +300,135 @@ class TestCase(utils.test_case.TestCaseAbs):
                     print(f"2D vol-weighted hist for {dim}D setup don't match")
                     analyze_status = False
 
+        for dim in [2, 3]:
+            for dump in ["00000", "final"]:
+                analyze_status &= check_single_grid_xdmf(
+                    f"advection_{dim}d_single_grid.out0.{dump}.phdf",
+                    f"advection_{dim}d.out0.00000.phdf.xdmf",
+                )
+
         return analyze_status
+
+
+def check_single_grid_xdmf(phdf_name, per_block_xdmf):
+    """Check a single-grid XDMF file against the .phdf it describes.
+
+    Every HDF DataItem must name a dataset with the declared shape, type and
+    precision, and every hyperslab must lie inside it. The points must be each
+    block's lattice from /Locations, bitwise. Each cell must use only its own
+    block's points and be positively oriented. The (name, center) set of the
+    attributes must equal that of the per-block XDMF file of the same deck.
+    """
+    errors = []
+    grids = ET.parse(phdf_name + ".xdmf").getroot().findall("./Domain/Grid")
+    if len(grids) != 1 or grids[0].get("GridType") != "Uniform":
+        print(f"ERROR: {phdf_name}.xdmf does not hold exactly one Uniform grid")
+        return False
+    grid = grids[0]
+
+    def ints(text):
+        return [int(v) for v in text.split()]
+
+    with h5py.File(phdf_name, "r") as f:
+        info = f["Info"].attrs
+        nb = int(info["NumMeshBlocks"])
+        ndim = int(info["NumDims"])
+        nx = [int(v) for v in info["MeshBlockSize"]]
+        nodes = [nx[0] + 1, nx[1] + 1, nx[2] + 1 if ndim == 3 else 1]
+        points_per_block = int(np.prod(nodes))
+        cells_per_block = int(np.prod(nx[:ndim]))
+
+        def load(item):
+            path = item.text.strip().split(":", 1)[1]
+            dset = f[path]
+            dims = ints(item.get("Dimensions"))
+            if list(dset.shape) != dims:
+                errors.append(f"{path} has shape {dset.shape}, declared {dims}")
+            if dset.dtype.itemsize != int(item.get("Precision")):
+                errors.append(f"{path} has precision {dset.dtype.itemsize}")
+            kind = {"Float": "f", "Int": "i"}[item.get("NumberType")]
+            if dset.dtype.kind != kind:
+                errors.append(f"{path} has type {dset.dtype}")
+            return dset[...]
+
+        def value(item):
+            if item.get("ItemType") != "HyperSlab":
+                return load(item)
+            selection, data_item = item.findall("DataItem")
+            start, stride, count = np.array(ints(selection.text)).reshape(3, -1)
+            data = load(data_item)
+            if np.any(start + (count - 1) * stride >= data.shape):
+                errors.append(f"hyperslab {start} {count} outside {data.shape}")
+            slab = data[
+                tuple(slice(s, s + c * t, t) for s, c, t in zip(start, count, stride))
+            ]
+            if slab.size != np.prod(ints(item.get("Dimensions"))):
+                errors.append(f"hyperslab size {slab.size} differs from Dimensions")
+            return slab.ravel()
+
+        topology = grid.find("Topology")
+        expected = "Hexahedron" if ndim == 3 else "Quadrilateral"
+        if topology.get("TopologyType") != expected:
+            errors.append(f"topology {topology.get('TopologyType')}, not {expected}")
+        if int(topology.get("NumberOfElements")) != nb * cells_per_block:
+            errors.append("NumberOfElements is not blocks times cells per block")
+        conn = value(topology.find("DataItem"))
+
+        geometry = grid.find("Geometry")
+        items = geometry.findall("DataItem")
+        if geometry.get("GeometryType") == "XY":
+            xy = value(items[0])
+            points = [xy[:, 0], xy[:, 1]]
+        else:
+            points = [value(item) for item in items][:ndim]
+
+        loc = [f["Locations/x"][...], f["Locations/y"][...], f["Locations/z"][...]]
+        for d in range(ndim):
+            lattice = np.empty((nb,) + tuple(nodes[::-1]))
+            for b in range(nb):
+                axes = [loc[e][b, : nodes[e]] for e in range(3)]
+                lattice[b] = np.meshgrid(*axes[::-1], indexing="ij")[2 - d]
+            if not np.array_equal(lattice.ravel(), points[d]):
+                errors.append(f"points in direction {d} differ from /Locations")
+
+        conn = conn.reshape(nb, cells_per_block, -1)
+        first = (np.arange(nb) * points_per_block)[:, None, None]
+        if np.any(conn < first) or np.any(conn >= first + points_per_block):
+            errors.append("a cell uses points of another block")
+        conn = conn.reshape(nb * cells_per_block, -1)
+        xyz = np.zeros((nb * points_per_block, 3))
+        for d in range(ndim):
+            xyz[:, d] = points[d]
+        origin = xyz[conn[:, 0]]
+        if ndim == 2:
+            orient = np.cross(xyz[conn[:, 1]] - origin, xyz[conn[:, 2]] - origin)[:, 2]
+        else:
+            orient = np.einsum(
+                "ij,ij->i",
+                xyz[conn[:, 1]] - origin,
+                np.cross(xyz[conn[:, 3]] - origin, xyz[conn[:, 4]] - origin),
+            )
+        if np.any(orient <= 0):
+            errors.append(f"{np.sum(orient <= 0)} cells are not positively oriented")
+
+        attributes = set()
+        for attribute in grid.findall("Attribute"):
+            center = attribute.get("Center")
+            values = value(attribute.find("DataItem"))
+            per_block = cells_per_block if center == "Cell" else points_per_block
+            if values.size != nb * per_block:
+                errors.append(f"{attribute.get('Name')} has {values.size} values")
+            attributes.add((attribute.get("Name"), center))
+
+    first_block = ET.parse(per_block_xdmf).getroot().find("./Domain/Grid/Grid")
+    expected = {
+        (a.get("Name"), a.get("Center")) for a in first_block.findall("Attribute")
+    }
+    if attributes != expected:
+        errors.append(
+            f"attributes differ from {per_block_xdmf}: {attributes ^ expected}"
+        )
+
+    for error in errors:
+        print(f"ERROR: {phdf_name}.xdmf: {error}")
+    return not errors

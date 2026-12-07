@@ -490,6 +490,18 @@ Outputs::Outputs(Mesh *pm, ParameterInput *pin, ApplicationInput *papp_in, SimTi
       op.write_xdmf = pin->GetOrAddBoolean(op.block_name, "write_xdmf", true);
       op.write_swarm_xdmf =
           pin->GetOrAddBoolean(op.block_name, "write_swarm_xdmf", false);
+      op.xdmf_single_grid =
+          pin->GetOrAddBoolean(op.block_name, "xdmf_single_grid", false);
+      if (op.xdmf_single_grid && pm->ndim < 2) {
+        op.xdmf_single_grid = false;
+        if (Globals::my_rank == 0) {
+          std::stringstream warn;
+          warn << "Output option xdmf_single_grid needs a 2D or 3D mesh. Writing one "
+                  "XDMF grid per block for output block '"
+               << op.block_name << "'";
+          PARTHENON_WARN(warn);
+        }
+      }
       pnew_type = std::make_shared<PHDF5Output>(op);
 #else
       msg << "### FATAL ERROR in Outputs constructor" << std::endl
