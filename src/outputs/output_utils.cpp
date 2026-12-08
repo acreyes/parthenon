@@ -387,6 +387,66 @@ void ComputeCoords(Mesh *pm, bool face, const IndexRange &ib, const IndexRange &
   }
 }
 
+void ComputeXdmfPoints(const XdmfGridShape &shape, const std::vector<Real> &x,
+                       const std::vector<Real> &y, const std::vector<Real> &z,
+                       std::vector<Real> &px, std::vector<Real> &py,
+                       std::vector<Real> &pz) {
+  // ComputeCoords stores nx + 1 faces per block in every direction, inactive ones too
+  const std::size_t nfx = shape.nx1 + 1, nfy = shape.nx2 + 1, nfz = shape.nx3 + 1;
+  const std::size_t nblocks = x.size() / nfx;
+  PARTHENON_REQUIRE(x.size() == nblocks * nfx && y.size() == nblocks * nfy &&
+                        z.size() == nblocks * nfz,
+                    "Face coordinates do not match the XDMF grid shape");
+  const std::size_t npoints = nblocks * shape.NodesPerBlock();
+  px.resize(npoints);
+  py.resize(npoints);
+  pz.resize(shape.ndim > 2 ? npoints : 0);
+  std::size_t n = 0;
+  for (std::size_t b = 0; b < nblocks; ++b) {
+    for (int k = 0; k < shape.NodesK(); ++k) {
+      for (int j = 0; j < shape.NodesJ(); ++j) {
+        for (int i = 0; i < shape.NodesI(); ++i, ++n) {
+          px[n] = x[b * nfx + i];
+          py[n] = y[b * nfy + j];
+          if (shape.ndim > 2) pz[n] = z[b * nfz + k];
+        }
+      }
+    }
+  }
+}
+
+template <typename T>
+std::vector<T> ComputeXdmfConnectivity(const XdmfGridShape &shape, std::size_t nblocks,
+                                       T first_node) {
+  const T si = 1;
+  const T sj = shape.NodesI();
+  const T sk = sj * shape.NodesJ();
+  const T nodes_per_block = shape.NodesPerBlock();
+  // corner offsets from node (k, j, i) of the cell's lower corner
+  const std::array<T, 8> corner = {0,      si,      si + sj,      sj,
+                                   sk + 0, sk + si, sk + si + sj, sk + sj};
+  std::vector<T> conn(nblocks * shape.CellsPerBlock() * shape.NodesPerCell());
+  std::size_t n = 0;
+  for (std::size_t b = 0; b < nblocks; ++b) {
+    const T block_first = first_node + static_cast<T>(b) * nodes_per_block;
+    for (int k = 0; k < shape.nx3; ++k) {
+      for (int j = 0; j < shape.nx2; ++j) {
+        for (int i = 0; i < shape.nx1; ++i) {
+          const T lower = block_first + k * sk + j * sj + i * si;
+          for (int c = 0; c < shape.NodesPerCell(); ++c) {
+            conn[n++] = lower + corner[c];
+          }
+        }
+      }
+    }
+  }
+  return conn;
+}
+template std::vector<int32_t> ComputeXdmfConnectivity<int32_t>(const XdmfGridShape &,
+                                                               std::size_t, int32_t);
+template std::vector<int64_t> ComputeXdmfConnectivity<int64_t>(const XdmfGridShape &,
+                                                               std::size_t, int64_t);
+
 constexpr void CheckMPISizeT() {
 #ifdef MPI_PARALLEL
   static_assert(std::is_integral<std::size_t>::value &&

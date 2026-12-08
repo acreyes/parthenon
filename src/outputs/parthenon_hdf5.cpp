@@ -32,6 +32,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "driver/driver.hpp"
@@ -303,6 +304,20 @@ void PHDF5Output::WriteOutputFileImpl(Mesh *pm, ParameterInput *pin, SimTime *tm
   // the same for all blocks
   auto all_vars_info =
       VarInfo::GetAll(get_vars(pm->block_list.front()), cellbounds, f_cellbounds);
+
+  const bool xdmf_single_grid =
+      output_params.write_xdmf && output_params.xdmf_single_grid;
+  const XdmfGridShape xdmf_shape{pm->ndim, nx1, nx2, nx3};
+  if (xdmf_single_grid) {
+    // A coordinates field on the node lattice is the grid's geometry, so the points
+    // are only written without one.
+    const bool coords_are_points =
+        std::any_of(all_vars_info.begin(), all_vars_info.end(), [&](const auto &v) {
+          return v.is_coordinate_field && xdmf_shape.IsNodeLattice(v, theDomain);
+        });
+    WriteXdmfMesh_(pm, xdmf_shape, theDomain, file, pl_xfer, my_offset, max_blocks_global,
+                   !coords_are_points);
+  }
 
   // We need to add information about the sparse variables to the HDF5 file, namely:
   // 1) Which variables are sparse
@@ -599,7 +614,7 @@ void PHDF5Output::WriteOutputFileImpl(Mesh *pm, ParameterInput *pin, SimTime *tm
     Kokkos::Profiling::pushRegion("genXDMF");
     // generate XDMF companion file
     XDMF::genXDMF(filename, pm, tm, theDomain, nx1, nx2, nx3, all_vars_info, swarm_info,
-                  output_params.write_xdmf, output_params.write_swarm_xdmf);
+                  output_params);
     Kokkos::Profiling::popRegion(); // genXDMF
   }
 
@@ -740,6 +755,102 @@ void PHDF5Output::WriteLevelsAndLocs_(Mesh *pm, hid_t file, const HDF5::H5P &pl,
               &loc_cnt[0], &glob_cnt[0], pl);
 
   Kokkos::Profiling::popRegion(); // write levels and locations
+}
+
+// Dataset creation properties for an /XdmfMesh dataset of shape (rows, cols), where
+// each block owns rows_per_block rows. Raw, these datasets cost several fields per
+// dump. Compressed, with chunks of whole blocks and at least 1 MiB, they cost a few
+// percent of one field. So they are compressed at level 5 or more even when the
+// output's compression level is lower; level 1 leaves connectivity twice as large.
+static HDF5::H5P XdmfMeshCreateProps(hsize_t rows_per_block, hsize_t cols,
+                                     std::size_t elem_bytes, hsize_t nblocks_total,
+                                     bool shuffle, int compression_level) {
+  using namespace HDF5;
+  H5P props = H5P::FromHIDCheck(H5Pcreate(H5P_DATASET_CREATE));
+  PARTHENON_HDF5_CHECK(H5Pset_fill_time(props, H5D_FILL_TIME_NEVER));
+#ifndef PARTHENON_DISABLE_HDF5_COMPRESSION
+  constexpr hsize_t min_chunk_bytes = 1024 * 1024;
+  const hsize_t block_bytes = rows_per_block * cols * elem_bytes;
+  const hsize_t blocks_per_chunk = std::clamp<hsize_t>(
+      (min_chunk_bytes + block_bytes - 1) / block_bytes, 1, nblocks_total);
+  const hsize_t chunk[2] = {blocks_per_chunk * rows_per_block, cols};
+  PARTHENON_HDF5_CHECK(H5Pset_chunk(props, cols > 1 ? 2 : 1, chunk));
+  if (shuffle) PARTHENON_HDF5_CHECK(H5Pset_shuffle(props));
+  PARTHENON_HDF5_CHECK(H5Pset_deflate(props, std::clamp(compression_level, 5, 9)));
+#endif
+  return props;
+}
+
+void PHDF5Output::WriteXdmfMesh_(Mesh *pm, const OutputUtils::XdmfGridShape &shape,
+                                 const IndexDomain &domain, hid_t file,
+                                 const HDF5::H5P &pl, hsize_t offset,
+                                 hsize_t max_blocks_global, bool write_points) const {
+  using namespace HDF5;
+  Kokkos::Profiling::pushRegion("write xdmf mesh");
+  const H5G gMesh = MakeGroup(file, "/XdmfMesh");
+  const hsize_t num_blocks_local = pm->block_list.size();
+  const int level = output_params.hdf5_compression_level;
+
+  if (write_points) {
+    const IndexShape &cellbounds = pm->GetLeafBlockCellBounds();
+    std::vector<Real> x, y, z, px, py, pz;
+    OutputUtils::ComputeCoords(pm, true, cellbounds.GetBoundsI(domain),
+                               cellbounds.GetBoundsJ(domain),
+                               cellbounds.GetBoundsK(domain), x, y, z);
+    OutputUtils::ComputeXdmfPoints(shape, x, y, z, px, py, pz);
+    const hsize_t P = shape.NodesPerBlock();
+    if (shape.ndim > 2) {
+      // Separate X, Y, Z arrays: within a block X repeats one row and Y and Z are runs
+      // of one value, so each compresses to almost nothing.
+      const H5P props =
+          XdmfMeshCreateProps(P, 1, sizeof(Real), max_blocks_global, false, level);
+      const hsize_t loc_offset[1] = {offset * P};
+      const hsize_t loc_cnt[1] = {num_blocks_local * P};
+      const hsize_t glob_cnt[1] = {max_blocks_global * P};
+      for (const auto &[name, data] : {std::make_pair("X", &px), std::make_pair("Y", &py),
+                                       std::make_pair("Z", &pz)}) {
+        HDF5WriteND(gMesh, name, data->data(), 1, loc_offset, loc_cnt, glob_cnt, pl,
+                    props);
+      }
+    } else {
+      // XY pairs, because XDMF readers take the spatial dimension from the geometry
+      // type, and X_Y_Z would turn a 2D mesh into a plane in 3D.
+      std::vector<Real> xy(2 * px.size());
+      for (std::size_t n = 0; n < px.size(); ++n) {
+        xy[2 * n] = px[n];
+        xy[2 * n + 1] = py[n];
+      }
+      const H5P props =
+          XdmfMeshCreateProps(P, 2, sizeof(Real), max_blocks_global, true, level);
+      const hsize_t loc_offset[2] = {offset * P, 0};
+      const hsize_t loc_cnt[2] = {num_blocks_local * P, 2};
+      const hsize_t glob_cnt[2] = {max_blocks_global * P, 2};
+      HDF5WriteND(gMesh, "XY", xy.data(), 2, loc_offset, loc_cnt, glob_cnt, pl, props);
+    }
+  }
+
+  auto write_connectivity = [&](auto first_node) {
+    using T = decltype(first_node);
+    const auto conn =
+        OutputUtils::ComputeXdmfConnectivity<T>(shape, num_blocks_local, first_node);
+    const hsize_t C = shape.CellsPerBlock();
+    const hsize_t npc = shape.NodesPerCell();
+    // Shuffle groups the bytes of the index pattern that repeats in every block
+    const H5P props =
+        XdmfMeshCreateProps(C, npc, sizeof(T), max_blocks_global, true, level);
+    const hsize_t loc_offset[2] = {offset * C, 0};
+    const hsize_t loc_cnt[2] = {num_blocks_local * C, npc};
+    const hsize_t glob_cnt[2] = {max_blocks_global * C, npc};
+    HDF5WriteND(gMesh, "Connectivity", conn.data(), 2, loc_offset, loc_cnt, glob_cnt, pl,
+                props);
+  };
+  const std::size_t first_node = offset * shape.NodesPerBlock();
+  if (shape.NeedsInt64(max_blocks_global)) {
+    write_connectivity(static_cast<int64_t>(first_node));
+  } else {
+    write_connectivity(static_cast<int32_t>(first_node));
+  }
+  Kokkos::Profiling::popRegion(); // write xdmf mesh
 }
 
 void PHDF5Output::WriteSparseInfo_(Mesh *pm, hbool_t *sparse_allocated,

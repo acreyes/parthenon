@@ -216,6 +216,7 @@ look like
    <parthenon/output1>
    file_type = hdf5
    write_xdmf = true # Determines whether xdmf annotations are output
+   xdmf_single_grid = false # One xdmf grid for the whole dump, see below
    # nonexistent variables/swarms are ignored
    variables = density, velocity, & # comments are still ok
                energy               # notice the & continuation character
@@ -740,6 +741,44 @@ capable of opening and visualizing Parthenon graphics dumps.
 
 For HDF5 outputs, the ``.xdmf`` files should be opened.
 In ParaView, select the “XDMF Reader” when prompted.
+
+Single-grid XDMF files
+^^^^^^^^^^^^^^^^^^^^^^
+
+By default the ``.xdmf`` file describes each mesh block as its own
+grid. With many blocks, the XML grows large (several MB per dump for a
+few thousand blocks) and a serial VisIt engine slows down. With
+
+::
+
+   <parthenon/output1>
+   xdmf_single_grid = true
+
+the ``.xdmf`` file instead describes the whole dump as one
+``Unstructured`` grid of quadrilaterals (2D) or hexahedra (3D). Each
+variable component is one ``HyperSlab`` over all blocks of its existing
+dataset, so the XML no longer grows with the number of blocks. The
+``.phdf`` gains a group ``/XdmfMesh`` holding the grid:
+
+- ``X``, ``Y`` and ``Z`` in 3D, or ``XY`` pairs in 2D: every block's own
+  node lattice, not shared with its neighbors, in block order and then
+  k, j, i. The values are the face coordinates written to ``/Locations``.
+  If a ``Metadata::CoordinatesVec`` field is output, it provides the
+  geometry and these datasets are not written.
+- ``Connectivity``: four (2D) or eight (3D) node indices per cell, int32,
+  or int64 when the number of nodes does not fit in int32.
+
+These datasets are always compressed (deflate level 5 or the output's
+``hdf5_compression_level``, whichever is higher), and stored they take
+roughly 0.1 to 0.15 of one uncompressed double field per dump. If
+Parthenon is built with ``PARTHENON_DISABLE_HDF5_COMPRESSION`` they are
+written uncompressed and take about 4 (2D) to 8 (3D) fields per dump.
+
+A single grid is one domain, so a parallel VisIt engine reads it on one
+rank. The per-block file can be faster with a parallel engine. The
+option has no effect on 1D meshes. The same variables are included as in
+the per-block file, except node-centered variables that do not have one
+value per node of the output domain, which are skipped with a warning.
 
 For openPMD outputs, the native BP5 reader can be used to open the files.
 However, this may perform poorly (due to lack of automated mesh decomposition

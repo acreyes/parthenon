@@ -21,7 +21,9 @@
 // C++
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -378,6 +380,53 @@ void PackOrUnpackVar(const VarInfo &info, bool do_ghosts, bool is_padded, idx_t 
 void ComputeCoords(Mesh *pm, bool face, const IndexRange &ib, const IndexRange &jb,
                    const IndexRange &kb, std::vector<Real> &x, std::vector<Real> &y,
                    std::vector<Real> &z);
+// Shape of the single unstructured XDMF grid. Every block contributes its own node
+// lattice, not shared with its neighbors, and its cells, in block-row order and then
+// k, j, i. Cell and node datasets flatten in the same order.
+struct XdmfGridShape {
+  int ndim;          // 2 or 3
+  int nx1, nx2, nx3; // cells per block in the output domain, nx3 == 1 in 2D
+
+  // Nodes along each direction, 1 in an inactive direction
+  int NodesK() const { return ndim > 2 ? nx3 + 1 : 1; }
+  int NodesJ() const { return nx2 + 1; }
+  int NodesI() const { return nx1 + 1; }
+  std::size_t NodesPerBlock() const {
+    return static_cast<std::size_t>(NodesK()) * NodesJ() * NodesI();
+  }
+  std::size_t CellsPerBlock() const { return static_cast<std::size_t>(nx3) * nx2 * nx1; }
+  int NodesPerCell() const { return ndim > 2 ? 8 : 4; }
+  // Whether a node-centered variable has exactly one value per lattice node, so that it
+  // flattens in the order of the grid's points. Mem-aligned node variables with ghost
+  // zones do not.
+  bool IsNodeLattice(const VarInfo &v, const IndexDomain domain) const {
+    if (v.where != MetadataFlag({Metadata::Node})) return false;
+    const auto [nk, nj, ni] = v.GetPaddedNumKJI(domain);
+    return (nk == NodesK()) && (nj == NodesJ()) && (ni == NodesI());
+  }
+  // Connectivity needs 64-bit indices once node indices no longer fit in int32
+  bool NeedsInt64(std::size_t nblocks_total) const {
+    return nblocks_total * NodesPerBlock() >
+           static_cast<std::size_t>(std::numeric_limits<int32_t>::max());
+  }
+};
+
+// Node coordinates of the local blocks' lattices. x, y and z are the per-block face
+// coordinates returned by ComputeCoords with face = true. px, py and pz get one value
+// per node. pz is left empty in 2D.
+void ComputeXdmfPoints(const XdmfGridShape &shape, const std::vector<Real> &x,
+                       const std::vector<Real> &y, const std::vector<Real> &z,
+                       std::vector<Real> &px, std::vector<Real> &py,
+                       std::vector<Real> &pz);
+
+// Connectivity of the local blocks' cells, NodesPerCell() node indices per cell.
+// first_node is the global index of the first local node. Quadrilateral corners run
+// counterclockwise in (x1, x2): (i, j), (i+1, j), (i+1, j+1), (i, j+1). A hexahedron
+// lists that quadrilateral at k and then at k+1.
+template <typename T>
+std::vector<T> ComputeXdmfConnectivity(const XdmfGridShape &shape, std::size_t nblocks,
+                                       T first_node);
+
 std::vector<Real> ComputeXminBlocks(Mesh *pm);
 std::vector<int64_t> ComputeLocs(Mesh *pm);
 std::vector<int> ComputeIDsAndFlags(Mesh *pm);
