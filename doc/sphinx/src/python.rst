@@ -187,6 +187,9 @@ with the same command line. The main program looks like
 ``ParthenonInitEnv(pin, opts)`` corresponds to the C++ overload described in
 :ref:`parthenonmanager` (the manager keeps a copy of ``pin``); the command line version
 ``ParthenonInitEnv(["prog", "-i", "input"])`` is also available.
+Values set from Python are stored as strings, like values read from an input file. A list
+is stored as comma separated values, so ``pin["block/x"] = [1, 2, 3]`` can be read in C++
+with ``GetVector<int>``.
 Once MPI is initialized, ``ParameterInput.load_file`` must be called on all ranks: like
 the C++ ``ParameterInput(filename)`` constructor, rank 0 reads the file and broadcasts
 it. Before MPI is initialized (e.g., in ``parthenon.cli``, which runs before
@@ -196,7 +199,8 @@ Field data is accessed on the host through packs, which play the role of a
 ``SparsePack`` for Python. Like a ``SparsePack``, variables are identified by base name:
 ``mb.pack(names)`` packs the named variables of a block, including all members of a
 sparse pool that are allocated on the block, and ``mb.pack(flags=[...])`` packs all
-allocated variables that have all of the given metadata flags. The pack is a context
+allocated variables that have all of the given metadata flags. Given both, as with
+``MakePackDescriptor``, only the named variables with all of the flags are packed. The pack is a context
 manager: entering it copies the variables to host mirrors, inside it ``pack[name]`` is a
 numpy array of a dense variable indexed ``[component, k, j, i]`` (all tensor dimensions
 are flattened into ``component``), and exiting it copies the data back to the device.

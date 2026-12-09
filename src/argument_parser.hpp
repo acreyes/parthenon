@@ -31,9 +31,7 @@
 namespace parthenon {
 
 //! Runtime options that control a Parthenon run, independent of the input parameters.
-//! Each member corresponds to a command line flag (see ArgParse), except for the input
-//! file (-i) which is replaced by passing a ParameterInput directly to
-//! ParthenonManager::ParthenonInitEnv.
+//! Each member corresponds to a command line flag (see ArgParse)
 struct RuntimeOptions {
   // -r <file> / -a <file>: restart (or analyze) from this file
   std::optional<std::string> restart_filename;

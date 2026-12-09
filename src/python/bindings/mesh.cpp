@@ -161,29 +161,30 @@ class HostVariable {
   typename DeviceView_t::host_mirror_type host_;
 };
 
-// The variables of a block, allocated or not, with the given base names (dense
-// variables and all members of sparse pools) or, if names is nullopt, with all of the
-// given flags
+// The variables of a block, allocated or not, that have all of the given flags and, if
+// names is given, one of the given base names (dense variables and all members of sparse
+// pools), as in MakePackDescriptor. Each name must be a variable on the block.
 VariableVector<Real> MatchVariables(const MeshBlockData<Real> &data,
                                     const std::optional<std::vector<std::string>> &names,
                                     const std::vector<MetadataFlag> &flags) {
   const auto &all_vars = data.GetVariableVector();
+  auto has_flags = [&](const auto &var) {
+    return std::all_of(flags.begin(), flags.end(),
+                       [&](const auto &flag) { return var->IsSet(flag); });
+  };
   VariableVector<Real> matched;
-  if (names) {
-    for (const auto &name : *names) {
-      const auto num_matched = matched.size();
-      std::copy_if(all_vars.begin(), all_vars.end(), std::back_inserter(matched),
-                   [&](const auto &var) { return var->base_name() == name; });
-      if (matched.size() == num_matched) {
-        throw nb::key_error(("No variable " + name + " on this block").c_str());
-      }
-    }
-  } else {
+  if (!names) {
     std::copy_if(all_vars.begin(), all_vars.end(), std::back_inserter(matched),
-                 [&](const auto &var) {
-                   return std::all_of(flags.begin(), flags.end(),
-                                      [&](const auto &flag) { return var->IsSet(flag); });
-                 });
+                 has_flags);
+    return matched;
+  }
+  for (const auto &name : *names) {
+    auto has_name = [&](const auto &var) { return var->base_name() == name; };
+    if (std::none_of(all_vars.begin(), all_vars.end(), has_name)) {
+      throw nb::key_error(("No variable " + name + " on this block").c_str());
+    }
+    std::copy_if(all_vars.begin(), all_vars.end(), std::back_inserter(matched),
+                 [&](const auto &var) { return has_name(var) && has_flags(var); });
   }
   return matched;
 }
@@ -199,14 +200,7 @@ bool IsPacked(const Variable<Real> &var) {
   return false;
 }
 
-// Common implementation of packs that give Python access to variables through host
-// copies, playing the role of a SparsePack on the host. Variables are identified by
-// their base names, so a sparse pool is packed with all of its allocated members.
-// Entering the context copies the variables to the host, where they can be accessed as
-// numpy arrays; exiting copies them back to the device. Copies can be limited to the
-// variables named in copy_in (to the host) and copy_out (to the device), e.g., to skip
-// copying in variables that are only written. HostVar provides Pull, Push, and Array for
-// one variable.
+// Host copies of variables, playing the role of a SparsePack on the host
 template <typename HostVar>
 class HostPackBase {
  public:
@@ -313,10 +307,10 @@ class HostPackBase {
 };
 
 // Pack of variables on one block, accessed as arrays indexed [component, k, j, i]
-class HostPack : public HostPackBase<HostVariable> {
+class HostBlockPack : public HostPackBase<HostVariable> {
  public:
-  HostPack(MeshBlock &mb, const std::optional<std::vector<std::string>> &names,
-           const std::vector<MetadataFlag> &flags) {
+  HostBlockPack(MeshBlock &mb, const std::optional<std::vector<std::string>> &names,
+                const std::vector<MetadataFlag> &flags) {
     for (const auto &var : MatchVariables(*mb.meshblock_data.Get(), names, flags)) {
       AddBaseName(var->base_name());
       if (IsPacked(*var)) {
@@ -539,8 +533,8 @@ void BindMesh(nb::module_ &m) {
           },
           nb::arg("dir"), "Cell width in direction dir (1, 2, or 3).");
 
-  nb::class_<HostPack> host_pack(
-      m, "HostPack",
+  nb::class_<HostBlockPack> host_pack(
+      m, "HostBlockPack",
       "Variables of a block copied to the host. Use as a context manager; inside the "
       "with block, pack[name] (or pack[name, sparse_id] for members of a sparse pool) is "
       "a numpy array indexed [component, k, j, i] whose changes are copied back to the "
@@ -628,7 +622,7 @@ void BindMesh(nb::module_ &m) {
              const std::vector<MetadataFlag> &flags,
              std::optional<std::vector<std::string>> copy_in,
              std::optional<std::vector<std::string>> copy_out) {
-            HostPack pack(self, names, flags);
+            HostBlockPack pack(self, names, flags);
             pack.SetCopies(copy_in, copy_out);
             return pack;
           },
@@ -636,9 +630,9 @@ void BindMesh(nb::module_ &m) {
           nb::kw_only(), nb::arg("copy_in") = nb::none(),
           nb::arg("copy_out") = nb::none(),
           "Pack variables of this block for access on the host. Packs the variables "
-          "with the given base names (including all allocated members of sparse "
-          "pools) or, if names is None, all allocated variables with all of the given "
-          "flags. Only the variables with base names in copy_in are copied to the host "
+          "with all of the given flags and, if names is not None, one of the given base "
+          "names (including all allocated members of sparse pools). Only the variables "
+          "with base names in copy_in are copied to the host "
           "on entry, and only those in copy_out are copied back on exit (default: all). "
           "The arrays of variables that are not copied in are uninitialized.");
 
@@ -697,10 +691,9 @@ void BindMesh(nb::module_ &m) {
           nb::kw_only(), nb::arg("copy_in") = nb::none(),
           nb::arg("copy_out") = nb::none(),
           "Pack variables of all blocks for access on the host as arrays indexed "
-          "[block, component, k, j, i] that are contiguous over all blocks. Packs the "
-          "variables with the given base names (including all allocated members of "
-          "sparse pools) or, if names is None, all allocated variables with all of the "
-          "given flags. copy_in and copy_out limit the copies as for MeshBlock.pack.");
+          "[block, component, k, j, i] that are contiguous over all blocks. Packs "
+          "variables as MeshBlock.pack does. copy_in and copy_out limit the copies as "
+          "for MeshBlock.pack.");
 
   nb::class_<Mesh>(m, "Mesh")
       .def_ro("ndim", &Mesh::ndim)

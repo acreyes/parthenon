@@ -151,6 +151,18 @@ class TestParseArgs(unittest.TestCase):
         self.assertEqual(pin.GetReal("a", "str"), 2.0)
         self.assertIs(pin.GetBoolean("a", "bool"), True)
 
+    def test_list_values(self):
+        # Lists are written as comma separated values, as in an input file
+        pin = parthenon.ParameterInput()
+        pin.add("a", "ints", [1, 2, 3])
+        pin["a/mixed"] = [0.5, True, "x"]
+        pin["a/one"] = [4]
+        self.assertEqual(pin.get_string_repr("a", "ints"), "1, 2, 3")
+        self.assertEqual(pin.get_string_repr("a", "mixed"), "0.5, true, x")
+        self.assertEqual(pin.get_string_repr("a", "one"), "4")
+        with self.assertRaises(ValueError):
+            pin.add("a", "bad", ["x,y"])
+
 
 class TestPackage(unittest.TestCase):
     def test_reexports_bindings(self):

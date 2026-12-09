@@ -21,6 +21,7 @@
 #include <string>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "outputs/io_wrapper.hpp"
 #include "parameter_input.hpp"
@@ -31,24 +32,35 @@ namespace parthenon {
 namespace python {
 
 namespace {
-// Values that can be added from Python. They are all added as unresolved strings, exactly
-// like values read from an input file, so that they can be read as any type that the
-// string can be converted to (e.g., 1 can be read as an integer or a Real), as with an
-// input file.
-using PyParamValue = std::variant<bool, int, Real, std::string>;
+// Values that can be added from Python. They are all added as unresolved strings, like
+// values read from an input file, so that they can be read as any type that the string
+// can be converted to (e.g., 1 can be read as an integer or a Real). A list is written
+// as comma separated values, so it can be read with GetVector.
+using PyParamScalar = std::variant<bool, int, Real, std::string>;
+using PyParamValue = std::variant<PyParamScalar, std::vector<PyParamScalar>>;
+
+std::string ToString(const PyParamScalar &value) {
+  if (const auto *str = std::get_if<std::string>(&value)) return *str;
+  if (const auto *b = std::get_if<bool>(&value)) return *b ? "true" : "false";
+  if (const auto *i = std::get_if<int>(&value)) return std::to_string(*i);
+  // Python's str of a float is the shortest string that converts back to the same value
+  return nb::str(nb::float_(std::get<Real>(value))).c_str();
+}
 
 ParamValue ToParamValue(const PyParamValue &value) {
-  if (const auto *str = std::get_if<std::string>(&value)) {
-    return UnresolvedString(*str);
+  if (const auto *scalar = std::get_if<PyParamScalar>(&value)) {
+    return UnresolvedString(ToString(*scalar));
   }
-  if (const auto *b = std::get_if<bool>(&value)) {
-    return UnresolvedString(*b ? "true" : "false");
+  std::string joined;
+  for (const auto &element : std::get<std::vector<PyParamScalar>>(value)) {
+    const auto str = ToString(element);
+    if (str.find(',') != std::string::npos) {
+      throw nb::value_error(
+          ("List elements can't contain commas, got '" + str + "'").c_str());
+    }
+    joined += (joined.empty() ? "" : ", ") + str;
   }
-  if (const auto *i = std::get_if<int>(&value)) {
-    return UnresolvedString(std::to_string(*i));
-  }
-  // Python's str of a float is the shortest string that converts back to the same value
-  return UnresolvedString(nb::str(nb::float_(std::get<Real>(value))).c_str());
+  return UnresolvedString(joined);
 }
 
 // Add the parameters of an input file to pin. Once MPI is initialized, this is
