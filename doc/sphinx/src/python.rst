@@ -1,0 +1,295 @@
+.. _python:
+
+Python Bindings
+===============
+
+Parthenon provides optional `nanobind <https://github.com/wjakob/nanobind>`_ bindings
+that allow the setup of a simulation (input parameters, packages, problem generator, and
+the main program) to be written in Python, while the packages and drivers that evolve
+the simulation remain in C++.
+
+Building
+--------
+
+The bindings are enabled with ``-DPARTHENON_ENABLE_PYTHON=ON``. nanobind is included as
+a git submodule (``external/nanobind``) that has its own submodules, so it must be
+checked out with
+
+.. code:: bash
+
+   git submodule update --init --recursive
+
+With ``PARTHENON_USE_SYSTEM_PACKAGES=ON`` an installed nanobind is used if it is found.
+Python (3.9 or newer, with development headers) is found with CMake's ``FindPython``;
+set ``Python_EXECUTABLE`` to choose an interpreter.
+
+Parthenon and Kokkos are compiled as position independent code (with
+``PARTHENON_IMPORT_KOKKOS=ON``, the imported Kokkos must have been built that way) and
+linked into each application's Python module, together with the core Parthenon
+bindings. Since each module contains its own copy of Parthenon and Kokkos, only one such
+module should be loaded in a Python process.
+
+Application packages
+--------------------
+
+A code binds its C++ components (packages, drivers, and anything else it wants to call
+from Python) in its own module, and ``parthenon_add_python_module`` from
+``cmake/ParthenonPython.cmake`` builds it into an importable Python package, a library
+that also contains Parthenon's Python package and any Python code the library provides.
+Applications are Python scripts that import the package to set up and run a problem.
+
+.. code:: cmake
+
+   parthenon_add_python_module(_myapp
+     PACKAGE myapp
+     SOURCES my_bindings.cpp
+     PYTHON_SOURCES myapp/__init__.py
+     LINK_LIBRARIES myapp-lib
+     OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
+creates the package ``myapp`` in ``OUTPUT_DIRECTORY`` (which defaults to
+``CMAKE_CURRENT_BINARY_DIR``):
+
+.. code:: text
+
+   myapp/
+     __init__.py                the PYTHON_SOURCES
+     _myapp.<ext>               the module, built from SOURCES and the Parthenon bindings
+     parthenon/                 Parthenon's Python package (myapp.parthenon)
+     _myapp/*.pyi, py.typed     type stubs (unless NO_STUBS)
+
+The extension module ``_myapp`` is private to the package, which is why its name starts
+with an underscore: applications never import it. The package's ``__init__.py`` imports
+the names it makes public from it (``from ._myapp import Initialize, MyDriver``) and the
+``parthenon`` subpackage, and applications use those through the package:
+
+.. code:: python
+
+   import myapp                  # the application's C++ components, e.g., myapp.Initialize
+   from myapp import parthenon   # Parthenon, e.g., parthenon.ParameterInput
+
+The package can also hold Python code of its own (``PYTHON_SOURCES``). The Parthenon
+types taken and returned by ``_myapp`` are the types of ``myapp.parthenon``, so objects
+pass freely between the two. The docstring of the advection example's package
+(``example/advection/python/advection/__init__.py``) describes the same layout.
+
+With ``OUTPUT_DIRECTORY`` on the Python path (e.g., for a script in that directory),
+``import myapp`` works. ``PYTHON_SOURCES`` are copied into the top level of the package, and are copied
+again when they change. With ``INSTALL_DESTINATION <dir>``, the package is installed to
+``<dir>``. When Parthenon is installed, ``find_package(parthenon)`` makes
+``parthenon_add_python_module`` available (after Python and nanobind have been found).
+
+The Parthenon bindings are compiled into each application module rather than imported
+from a separate one. The module must call ``ImportParthenon``, which binds them as the
+submodule ``_myapp.parthenon``, before binding anything that takes or returns a
+Parthenon type, since nanobind can only convert types that are already bound:
+
+.. code:: cpp
+
+   #include <parthenon_nanobind.hpp>
+
+   NB_MODULE(_myapp, m) {
+     parthenon::python::ImportParthenon(m);
+     m.def("Initialize", &my_package::Initialize);
+     nanobind::class_<MyDriver, parthenon::MultiStageDriver>(m, "MyDriver")
+         .def(nanobind::init<parthenon::ParameterInput *, parthenon::ApplicationInput *,
+                             parthenon::Mesh *>());
+   }
+
+The ``parthenon`` subpackage re-exports these bindings and adds Python helpers such as
+``parthenon.cli``. It imports the module itself, so the package's code only needs
+``from . import _myapp, parthenon``, and applications ``from myapp import parthenon``.
+
+Type stubs of the module are generated with nanobind's ``stubgen`` after it is built. Since ``parthenon`` re-exports the module's ``parthenon`` submodule, type
+checkers see the same types in both, so application code that passes
+``parthenon.ParameterInput`` objects to the module's functions can be type checked. Since
+the stubs are generated by importing the module, the build must be able to import it;
+builds that cannot (e.g., when cross compiling, or when a GPU driver library is missing
+on the build host) pass ``NO_STUBS``.
+
+Command line
+------------
+
+``parthenon.cli`` parses the same command line as a C++ Parthenon executable
+(``-i``, ``-r``, ``-a``, ``-d``, ``-p``, ``-c``, ``-m``, ``-t``, ``-w``, ``--kokkos-*``
+arguments, and ``block/par=value`` overrides), with ``argparse``. Applications can add
+their own options:
+
+.. code:: python
+
+   from myapp import parthenon
+
+   parser = parthenon.cli.make_parser(description="My application")
+   parser.add_argument("--my-option")
+   args = parthenon.cli.parse_args(argv, parser)
+   args.namespace.my_option             # the application's options
+   pin = args.parameter_input()         # input file with the overrides applied
+   pman.ParthenonInitEnv(pin, args.options)
+
+Errors are reported by ``argparse``, which exits with status 2. ``-c`` prints the
+configuration and exits with status 0 (the C++ executables exit with an error status).
+An application that sets its parameters in Python can make the input file optional with
+``parse_args(argv, parser, require_input=False)``, and pass its parameters to
+``args.parameter_input(base)``, which reads the input file (if any) and applies the
+overrides on top of ``base``. Parameters set in Python (``bool``, ``int``, ``float``, or
+``str`` values) are converted to strings and parsed like values in an input file, so they
+can be read as any type that the string converts to (e.g., ``1`` can be read as an
+integer or a ``Real``).
+
+Running with MPI
+----------------
+
+Like a C++ executable, a Python application runs in parallel by launching it on every
+rank, e.g.,
+
+.. code:: bash
+
+   mpirun -np 4 python run_advection.py
+
+MPI (and Kokkos) are initialized by ``ParthenonInitEnv``. Each rank runs the whole
+script; problem generators and other callbacks are only called for the blocks of the
+rank, and anything else (e.g., printing) happens on every rank.
+
+Using the bindings
+------------------
+
+The Python advection example (``example/advection/python``) is a complete example. The
+package ``advection`` is a library that provides the C++ advection package and driver
+(and ``advection.parthenon``). The application, ``run_advection.py``, imports it and
+implements ``ProcessPackages``, the problem generators, and the main program in Python.
+Without an input file, it uses ``advection_input()``, which sets the parameters of
+``parthinput.advection`` in Python. The build puts a copy of ``run_advection.py`` next to
+the package, with the build's Python in its ``#!`` line, so that
+``<build>/example/advection/python/run_advection.py`` runs like ``advection-example``,
+with the same command line. The main program looks like
+
+.. code:: python
+
+   import advection
+   from advection import parthenon
+
+   pin = parthenon.ParameterInput()
+   pin.load_file("parthinput.advection")
+   pin["parthenon/time/tlim"] = 0.5
+
+   pman = parthenon.ParthenonManager()
+   pman.app_input.ProcessPackages = process_packages
+   pman.app_input.ProblemGenerator = block_problem_generator
+   pman.app_input.RegisterDefaultReflectingBoundaryConditions()
+
+   pman.ParthenonInitEnv(pin, parthenon.RuntimeOptions(run_dir="output"))
+   pman.ParthenonInitPackagesAndMesh()
+   driver = advection.AdvectionDriver(pman.pinput, pman.app_input, pman.pmesh)
+   driver.Execute()
+   del driver
+   pman.ParthenonFinalize()
+
+``ParthenonInitEnv(pin, opts)`` corresponds to the C++ overload described in
+:ref:`parthenonmanager` (the manager keeps a copy of ``pin``); the command line version
+``ParthenonInitEnv(["prog", "-i", "input"])`` is also available.
+Values set from Python are stored as strings, like values read from an input file. A list
+is stored as comma separated values, so ``pin["block/x"] = [1, 2, 3]`` can be read in C++
+with ``GetVector<int>``.
+Once MPI is initialized, ``ParameterInput.load_file`` must be called on all ranks: like
+the C++ ``ParameterInput(filename)`` constructor, rank 0 reads the file and broadcasts
+it. Before MPI is initialized (e.g., in ``parthenon.cli``, which runs before
+``ParthenonInitEnv``), each rank reads the file.
+
+Field data is accessed on the host through packs, which play the role of a
+``SparsePack`` for Python. Like a ``SparsePack``, variables are identified by base name:
+``mb.pack(names)`` packs the named variables of a block, including all members of a
+sparse pool that are allocated on the block, and ``mb.pack(flags=[...])`` packs all
+allocated variables that have all of the given metadata flags. Given both, as with
+``MakePackDescriptor``, only the named variables with all of the flags are packed. The pack is a context
+manager: entering it copies the variables to host mirrors, inside it ``pack[name]`` is a
+numpy array of a dense variable indexed ``[component, k, j, i]`` (all tensor dimensions
+are flattened into ``component``), and exiting it copies the data back to the device.
+Members of a sparse pool are accessed as ``pack[name, sparse_id]``, and
+``pack.sparse_ids(name)`` lists the sparse IDs allocated on the block. On host-only
+builds the mirrors are the device data, so nothing is copied. Arrays are only valid
+inside the ``with`` block.
+
+The copies can be limited to the variables that are read or written, with lists of base
+names: ``mb.pack(names, copy_in=[...], copy_out=[...])`` only copies the variables in
+``copy_in`` to the host on entry and those in ``copy_out`` back to the device on exit
+(by default, all variables are copied both ways). For example, a problem generator that
+only writes its variables passes ``copy_in=[]``. The arrays of variables that are not
+copied in are uninitialized, so all of their values that are copied out must be
+written.
+
+.. code:: python
+
+   def problem_generator(mb, pin):
+       (ks, ke), (js, je), (ib, ie) = mb.bounds(parthenon.IndexDomain.interior)
+       x1 = mb.coords.Xc(1)  # cell centers of the entire block, including ghosts
+       with mb.pack(["advected", "v"]) as pack:
+           pack["advected"][:, ks : ke + 1, js : je + 1, ib : ie + 1] = ...
+           pack["v"][1, ks : ke + 1, js : je + 1, ib : ie + 1] = ...  # second component
+
+       with mb.pack(["my_sparse_pool"]) as pack:
+           for sparse_id in pack.sparse_ids("my_sparse_pool"):
+               pack["my_sparse_pool", sparse_id][...] = ...
+
+MeshData packs
+^^^^^^^^^^^^^^
+
+A ``MeshData`` (e.g., the argument of a ``MeshProblemGenerator``) is packed the same way
+with ``md.pack(names)`` or ``md.pack(flags=[...])``, but its arrays are indexed
+``[block, component, k, j, i]``. Since the data of a variable is only contiguous within
+each block, entering the pack gathers the blocks into a single buffer on the device,
+which is contiguous over all blocks, and copies it to the host; exiting copies it back
+and scatters it to the blocks. A member of a sparse pool only has rows for the blocks it
+is allocated on, and ``pack.block_indices(name, sparse_id)`` gives the index in the
+``MeshData`` of the block of each row (for dense variables, row ``b`` is block ``b``).
+
+``md.NumBlocks()``, ``md.block(b)``, and ``md.blocks`` give access to the blocks,
+``md.bounds(domain)`` gives the index ranges (which are the same on all blocks), and
+``md.coords.Xc(dir)``, ``Xf(dir)``, and ``Dx(dir)`` give the coordinates of all blocks as
+arrays indexed ``[block, index]`` (``[block]`` for ``Dx``).
+
+.. code:: python
+
+   def mesh_problem_generator(mesh, pin, md):
+       (ks, ke), (js, je), (ib, ie) = md.bounds(parthenon.IndexDomain.interior)
+       x1 = md.coords.Xc(1)[:, ib : ie + 1]  # [block, i]
+       with md.pack(["advected"]) as pack:
+           pack["advected"][:, :, ks : ke + 1, js : je + 1, ib : ie + 1] = ...
+
+The advection example implements both versions of the problem generator, selected with
+``--pgen block`` (the default) or ``--pgen mesh``.
+
+Notes:
+
+* Python callables may be assigned to the ``ApplicationInput`` hooks and to the
+  ``StateDescriptor`` callbacks (``FillDerivedBlock``, ``EstimateTimestepBlock``, ...).
+  They are called with the GIL held; ``Driver.Execute`` releases the GIL while
+  C++ is running.
+* As in C++ (see :ref:`state`), a ``StateDescriptor`` callback can be registered to run
+  after or before the same callback of other packages. Assigning a callable registers it
+  without dependencies, and ``Register`` sets the dependencies:
+
+  .. code:: python
+
+     app = parthenon.StateDescriptor("advection_app")
+     # Run before the advection package's FillDerived, which uses what PreFill computes
+     app.FillDerivedBlock.Register(advection.PreFill, before=["advection_package"])
+     app.PostFillDerivedBlock = advection.PostFill
+
+  Reading the attribute gives the registration, with ``callback``, ``depends_on``
+  (``after``), and ``required_by`` (``before``).
+* ``StateDescriptor.AddParam`` stores ``bool``, ``int``, ``float``, and ``str`` values as
+  the corresponding C++ types, so they can be read with ``Param<T>`` in C++. Other Python
+  objects are stored as Python objects.
+* ``StateDescriptor.Param`` reads params of the types above, ``std::size_t``, and
+  ``std::vector`` of ``bool``, ``int``, ``Real`` and ``std::string``. A module adds its
+  own types, which must be bound or have a nanobind type caster, by calling
+  ``parthenon::python::RegisterParamType<MyType>()`` after ``ImportParthenon``.
+* Drivers and any other objects holding simulation data must be deleted before
+  ``ParthenonFinalize``. ``ParthenonFinalize`` clears the params of the mesh's packages
+  and the ``ApplicationInput`` callbacks (see :ref:`parthenonmanager`), so they do not
+  outlive Kokkos and the Python callables they hold are released.
+* ``ParameterInput`` getters finalize parsing, after which parameters can no longer be
+  added with ``add`` or ``load_file`` (as in C++).
+
+.. note::
+    This file was made in part with generative AI.
